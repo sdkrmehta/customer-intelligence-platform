@@ -291,9 +291,17 @@ def load_transactions(
         if cache_path.exists():
             data = pd.read_parquet(cache_path)
             # Reconstruct Product_List (stored as string in parquet)
-            if "Product_List" in data.columns and data["Product_List"].dtype == object:
-                data["Product_List"] = data["Product_List"].apply(
-                    lambda v: ast.literal_eval(v) if isinstance(v, str) else v
+            if "Product_List" in data.columns and (
+                data["Product_List"].dtype == object
+                or pd.api.types.is_string_dtype(data["Product_List"])
+            ):
+                data["Product_List"] = pd.Series(
+                    [
+                        parse_products(v) if isinstance(v, str) else v
+                        for v in data["Product_List"]
+                    ],
+                    index=data.index,
+                    dtype=object,
                 )
             quality = _compute_quality(data, len(data))
             if sample_frac is not None and 0 < sample_frac < 1:

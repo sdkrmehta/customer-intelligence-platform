@@ -249,3 +249,6 @@ python -m pytest tests/ -v --tb=short
 
 ## License
 This project is licensed under the MIT License.
+
+## Author
+Suraj Deep Kumar Mehta

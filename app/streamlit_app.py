@@ -1,23 +1,25 @@
-"""Streamlit interface for the Customer Intelligence Platform.
+"""Streamlit multipage interface for the Customer Intelligence Platform.
 
 Enterprise-grade, responsive customer intelligence platform featuring:
+- Multipage URL routing with a custom 404 Page Not Found view
 - Executive KPI dashboard with interactive Plotly visualizations
-- 360 individual customer return likelihood and CLV forecast
-- Local SHAP explainability drivers
-- Personalized hybrid product recommendations
-- Bulk cohort scoring and CSV export
-- RFM and K-Means customer segmentation with 2D PCA cluster space
-- Market basket FP-Growth cross-sell cart simulator
-- Model governance, 5-fold CV, global SHAP plots, and MLflow leaderboard
-- Responsive styling optimized for desktop, tablet, and mobile screens
+- Customer 360 return likelihood, CLV forecast, SHAP drivers & recommendations
+- Fast vectorized batch cohort scoring and CSV export
+- Dynamic RFM and K-Means customer segmentation with 2D PCA cluster space
+- Interactive Market Basket FP-Growth rule mining & cross-sell cart simulator
+- Model governance, stratified CV, global SHAP explainability, and MLflow leaderboard
+- Data ingestion audit and real Parquet cache inspection
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import html
+import random
+from collections import Counter, defaultdict
 from io import BytesIO
 from pathlib import Path
-import random
+from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -25,51 +27,128 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from src.data.loader import DataQualityError
+from src.data.loader import DataQualityError, parse_products
 from src.data.preprocessing import dashboard_data
 from src.evaluation.tracking import get_experiment_runs
-from src.models.market_basket import get_basket_cross_sell
+from src.models.market_basket import get_basket_cross_sell, mine_association_rules
 from src.models.purchase_predictor import (
+    _model_probability,
+    customer_feature_row,
     load_artifact,
     predict_customer_purchase,
     train_and_save,
 )
 from src.models.recommender import recommend_products
-from src.utils.config import AVAILABLE_MODELS, MODEL_DISPLAY_NAMES
-
+from src.utils.config import (
+    AVAILABLE_MODELS,
+    BAND_HIGH_THRESHOLD,
+    BAND_MEDIUM_THRESHOLD,
+    FEATURE_COLUMNS,
+    MODEL_DISPLAY_NAMES,
+    REC_WEIGHT_ASSOCIATION,
+    REC_WEIGHT_CONTEXT,
+    REC_WEIGHT_PERSONAL,
+    REC_WEIGHT_POPULARITY,
+)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATASET = PROJECT_DIR / "data" / "raw" / "Retail_Transactions_Dataset.csv"
+PROCESSED_DIR = PROJECT_DIR / "data" / "processed"
 MODEL_FILE = PROJECT_DIR / "models" / "purchase_predictor.joblib"
 
-st.set_page_config(
-    page_title="Customer Intelligence Platform",
-    page_icon=None,
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+ROUTES: list[dict[str, str]] = [
+    {
+        "path": "",
+        "title": "Executive Dashboard",
+        "icon": ":material/monitoring:",
+        "desc": "KPI summary, monthly revenue trajectory, metro performance, and top products.",
+    },
+    {
+        "path": "customer-profile",
+        "title": "Customer Profile",
+        "icon": ":material/person_search:",
+        "desc": "Individual repeat purchase probability, CLV forecast, SHAP drivers, and recommendations.",
+    },
+    {
+        "path": "batch-scoring",
+        "title": "Batch Scoring",
+        "icon": ":material/groups:",
+        "desc": "Vectorized cohort scoring, persona tagging, and portfolio CSV export.",
+    },
+    {
+        "path": "segmentation",
+        "title": "Segmentation",
+        "icon": ":material/donut_large:",
+        "desc": "RFM K-Means behavioral personas, cluster metrics, and 2D PCA projection.",
+    },
+    {
+        "path": "market-basket",
+        "title": "Market Basket",
+        "icon": ":material/shopping_cart:",
+        "desc": "FP-Growth association rule explorer and interactive cart cross-sell simulator.",
+    },
+    {
+        "path": "model-governance",
+        "title": "Model Governance",
+        "icon": ":material/model_training:",
+        "desc": "Holdout evaluation, k-fold CV, global SHAP explainability, CLV, and MLflow history.",
+    },
+    {
+        "path": "data-quality",
+        "title": "Data Quality",
+        "icon": ":material/verified_user:",
+        "desc": "Schema validation summary, date coverage, and Parquet storage inspection.",
+    },
+]
+VALID_ROUTE_PATHS: set[str] = {r["path"] for r in ROUTES}
+ROUTE_BY_PATH: dict[str, dict[str, str]] = {r["path"]: r for r in ROUTES}
+
+SEGMENT_STRATEGY_MAP: list[tuple[str, str, str, str]] = [
+    (
+        "champions",
+        "#10b981",
+        "rgba(16, 185, 129, 0.08)",
+        "VIP reward programs, early product access, and high-margin upsells.",
+    ),
+    (
+        "at risk",
+        "#ef4444",
+        "rgba(239, 68, 68, 0.08)",
+        "Targeted win-back incentives, churn prevention outreach, and feedback surveys.",
+    ),
+    (
+        "new",
+        "#f59e0b",
+        "rgba(245, 158, 11, 0.08)",
+        "Onboarding welcome bundles, second-order nudges, and category discovery.",
+    ),
+    (
+        "regular",
+        "#6366f1",
+        "rgba(99, 102, 241, 0.08)",
+        "Loyalty tier progression, cross-category bundles, and cadence reminders.",
+    ),
+]
 
 
 # ============================================================================
-# CUSTOM RESPONSIVE CSS & MINIMAL CORPORATE THEME
+# STYLING & UI HELPERS
 # ============================================================================
 def inject_custom_css() -> None:
-    """Inject clean responsive CSS, removing platform chrome, deploy buttons, and visual clutter."""
+    """Inject responsive, theme-aware CSS while keeping native loading status visible."""
     st.markdown(
         """
         <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-        
+
         html, body, [class*="css"] {
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
         }
 
-        /* Completely hide Streamlit Deploy button, toolbar actions, and default decoration */
+        /* Hide unnecessary Streamlit deploy/menu/footer chrome; preserve status widget & nav */
         .stAppDeployButton,
         [data-testid="stDeployButton"],
-        [data-testid="stToolbarActions"],
         [data-testid="stDecoration"],
-        [data-testid="stStatusWidget"],
         #MainMenu,
         footer {
             display: none !important;
@@ -77,55 +156,95 @@ def inject_custom_css() -> None:
         }
 
         header[data-testid="stHeader"] {
-            background: transparent !important;
+            backdrop-filter: blur(8px);
+            border-bottom: 1px solid rgba(148, 163, 184, 0.16);
         }
 
-        /* Main block padding */
+        /* Main content container */
         .main .block-container {
-            padding-top: 1.5rem !important;
+            padding-top: 1.25rem !important;
             padding-bottom: 2.5rem !important;
-            padding-left: 2rem !important;
-            padding-right: 2rem !important;
+            padding-left: clamp(0.85rem, 2.2vw, 2rem) !important;
+            padding-right: clamp(0.85rem, 2.2vw, 2rem) !important;
             max-width: 1400px;
         }
 
-        /* Cards */
+        /* Theme-aware cards */
         .ui-card {
-            background: rgba(255, 255, 255, 0.04);
-            border: 1px solid rgba(140, 140, 160, 0.2);
+            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
+            border: 1px solid rgba(148, 163, 184, 0.25);
             border-radius: 12px;
-            padding: 1.25rem 1.5rem;
-            margin-bottom: 1.25rem;
-            backdrop-filter: blur(8px);
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+            padding: 1.2rem 1.4rem;
+            margin-bottom: 1.15rem;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
         }
 
-        /* KPI Metric Cards */
+        /* Responsive equal-height KPI & Card Grids */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+            gap: 0.85rem;
+            margin-bottom: 1rem;
+            align-items: stretch;
+        }
+        .kpi-grid-compact {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            gap: 0.85rem;
+            margin-bottom: 1rem;
+            align-items: stretch;
+        }
+        .card-grid-4 {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 0.85rem;
+            margin-bottom: 1rem;
+            align-items: stretch;
+        }
+
         .kpi-container {
-            background: linear-gradient(135deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%);
-            border: 1px solid rgba(160, 160, 180, 0.2);
+            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
+            border: 1px solid rgba(148, 163, 184, 0.25);
             border-radius: 10px;
             padding: 1rem 1.15rem;
-            margin-bottom: 0.75rem;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            min-width: 0;
         }
         .kpi-label {
-            font-size: 0.75rem;
+            font-size: 0.72rem;
             font-weight: 600;
             text-transform: uppercase;
-            letter-spacing: 0.06em;
+            letter-spacing: 0.05em;
             color: #8892b0;
-            margin-bottom: 0.25rem;
+            margin-bottom: 0.3rem;
         }
         .kpi-value {
-            font-size: 1.6rem;
+            font-size: clamp(1.2rem, 1.7vw, 1.55rem);
             font-weight: 700;
-            line-height: 1.2;
-            color: inherit;
+            line-height: 1.25;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .kpi-value-wrap {
+            font-size: clamp(1.02rem, 1.35vw, 1.25rem);
+            font-weight: 700;
+            line-height: 1.3;
+            word-break: break-word;
         }
         .kpi-subtext {
             font-size: 0.75rem;
-            margin-top: 0.25rem;
+            margin-top: 0.3rem;
             color: #10b981;
+            font-weight: 500;
+        }
+        .kpi-subtext-muted {
+            font-size: 0.75rem;
+            margin-top: 0.3rem;
+            color: #8892b0;
             font-weight: 500;
         }
 
@@ -134,23 +253,23 @@ def inject_custom_css() -> None:
             background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
             color: #ffffff;
             border-radius: 12px;
-            padding: 1.5rem 1.75rem;
-            margin-bottom: 1.5rem;
-            border: 1px solid rgba(255, 255, 255, 0.1);
+            padding: 1.35rem 1.65rem;
+            margin-bottom: 1.25rem;
+            border: 1px solid rgba(255, 255, 255, 0.12);
         }
         .hero-title {
-            font-size: 1.75rem;
+            font-size: clamp(1.3rem, 2.2vw, 1.7rem);
             font-weight: 700;
             letter-spacing: -0.01em;
-            margin-bottom: 0.35rem;
+            margin-bottom: 0.3rem;
             color: #ffffff !important;
         }
         .hero-subtitle {
-            font-size: 0.9rem;
-            color: #94a3b8 !important;
-            max-width: 800px;
+            font-size: 0.88rem;
+            color: #cbd5e1 !important;
+            max-width: 820px;
             line-height: 1.5;
-            margin-bottom: 0.85rem;
+            margin-bottom: 0.8rem;
         }
         .hero-chips {
             display: flex;
@@ -160,48 +279,49 @@ def inject_custom_css() -> None:
         }
         .hero-chip {
             background: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.15);
+            border: 1px solid rgba(255, 255, 255, 0.16);
             border-radius: 6px;
             padding: 3px 10px;
             font-size: 0.75rem;
             font-weight: 500;
-            color: #cbd5e1;
+            color: #e2e8f0;
         }
 
-        /* Pill Badges */
+        /* Theme-safe translucent badges */
         .badge {
             display: inline-flex;
             align-items: center;
-            padding: 3px 10px;
+            padding: 3px 11px;
             border-radius: 9999px;
             font-size: 0.75rem;
             font-weight: 600;
             letter-spacing: 0.02em;
+            white-space: nowrap;
         }
         .badge-high {
-            background: #dcfce7;
-            color: #15803d;
-            border: 1px solid #86efac;
+            background: rgba(16, 185, 129, 0.14);
+            color: #10b981;
+            border: 1px solid rgba(16, 185, 129, 0.45);
         }
         .badge-medium {
-            background: #fef9c3;
-            color: #854d0e;
-            border: 1px solid #fde047;
+            background: rgba(245, 158, 11, 0.14);
+            color: #d97706;
+            border: 1px solid rgba(245, 158, 11, 0.45);
         }
         .badge-low {
-            background: #f1f5f9;
-            color: #475569;
-            border: 1px solid #cbd5e1;
+            background: rgba(148, 163, 184, 0.15);
+            color: #64748b;
+            border: 1px solid rgba(148, 163, 184, 0.4);
         }
         .badge-segment {
-            background: #ede9fe;
-            color: #6d28d9;
-            border: 1px solid #c4b5fd;
+            background: rgba(99, 102, 241, 0.15);
+            color: #6366f1;
+            border: 1px solid rgba(99, 102, 241, 0.45);
         }
 
-        /* Likelihood Progress Bar */
+        /* Progress meter */
         .meter-wrapper {
-            background: rgba(150, 150, 150, 0.15);
+            background: rgba(148, 163, 184, 0.2);
             border-radius: 999px;
             height: 10px;
             width: 100%;
@@ -214,64 +334,116 @@ def inject_custom_css() -> None:
             transition: width 0.3s ease;
         }
 
-        /* Persona Strategy Cards */
+        /* Persona & Driver cards */
         .persona-card {
             border-radius: 10px;
-            padding: 1rem;
-            border: 1px solid rgba(150, 150, 160, 0.2);
+            padding: 1rem 1.1rem;
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 0.6rem;
+        }
+        .driver-card {
+            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            border-radius: 10px;
+            padding: 0.9rem 1rem;
             height: 100%;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
         }
 
-        /* Responsive Breakpoints */
-        @media (max-width: 768px) {
-            .main .block-container {
-                padding-left: 0.75rem !important;
-                padding-right: 0.75rem !important;
-                padding-top: 0.75rem !important;
+        /* Custom 404 Page */
+        .error-404-card {
+            max-width: 780px;
+            margin: 1.5rem auto;
+            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            border-radius: 16px;
+            padding: 2rem;
+            text-align: center;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+        }
+        .error-404-code {
+            display: inline-block;
+            font-size: 0.85rem;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            padding: 4px 12px;
+            border-radius: 999px;
+            background: rgba(239, 68, 68, 0.14);
+            color: #ef4444;
+            border: 1px solid rgba(239, 68, 68, 0.4);
+            margin-bottom: 0.75rem;
+        }
+        .error-404-path {
+            display: inline-block;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 0.85rem;
+            padding: 4px 10px;
+            border-radius: 6px;
+            background: rgba(148, 163, 184, 0.14);
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            margin: 0.5rem 0 1rem 0;
+            word-break: break-all;
+        }
+        .nav-cta-primary {
+            display: inline-block;
+            padding: 0.6rem 1.25rem;
+            border-radius: 8px;
+            background: #4f46e5;
+            color: #ffffff !important;
+            text-decoration: none !important;
+            font-weight: 600;
+            font-size: 0.9rem;
+            margin-top: 0.4rem;
+            border: 1px solid #4338ca;
+        }
+        .nav-cta-primary:hover {
+            background: #4338ca;
+        }
+        .route-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+            gap: 0.75rem;
+            margin-top: 1.25rem;
+            text-align: left;
+        }
+        .route-card-link {
+            display: block;
+            padding: 0.85rem 1rem;
+            border-radius: 10px;
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: rgba(128, 128, 150, 0.05);
+            text-decoration: none !important;
+            color: inherit !important;
+            transition: border-color 0.15s ease, transform 0.15s ease;
+        }
+        .route-card-link:hover {
+            border-color: #6366f1;
+            transform: translateY(-1px);
+        }
+
+        /* Responsive column stacking on tablet & mobile (Streamlit 1.40+ stColumn testid) */
+        @media (max-width: 900px) {
+            [data-testid="stHorizontalBlock"] {
+                flex-wrap: wrap !important;
             }
-            .hero-banner {
-                padding: 1rem !important;
-                border-radius: 10px !important;
-            }
-            .hero-title {
-                font-size: 1.35rem !important;
-            }
-            .hero-subtitle {
-                font-size: 0.8rem !important;
-            }
-            .kpi-value {
-                font-size: 1.3rem !important;
-            }
-            [data-testid="column"] {
+            [data-testid="stColumn"] {
                 min-width: 100% !important;
                 flex: 1 1 100% !important;
-                margin-bottom: 0.5rem !important;
+                margin-bottom: 0.4rem !important;
             }
-        }
-
-        @media (min-width: 769px) and (max-width: 1100px) {
-            [data-testid="column"] {
-                min-width: 48% !important;
-                flex: 1 1 48% !important;
+            .hero-banner {
+                padding: 1rem 1.15rem !important;
             }
-        }
-
-        /* Tab bar styling */
-        .stTabs [data-baseweb="tab-list"] {
-            gap: 4px;
-            border-bottom: 1.5px solid rgba(150, 150, 160, 0.2);
-            padding-bottom: 2px;
-            overflow-x: auto;
-            white-space: nowrap;
-        }
-        .stTabs [data-baseweb="tab"] {
-            border-radius: 6px 6px 0 0;
-            padding: 6px 14px;
-            font-weight: 500;
-            font-size: 0.85rem;
+            .error-404-card {
+                padding: 1.35rem 1rem;
+            }
         }
         </style>
         """,
@@ -279,43 +451,394 @@ def inject_custom_css() -> None:
     )
 
 
-@st.cache_resource(show_spinner=False)
-def get_cached_artifact(model_file: str, modified_time: float) -> dict:
-    """Cache the saved model artifact and refresh when file mtime changes."""
-    return load_artifact(model_file)
-
-
 def format_percent(value: float | None) -> str:
-    """Format floating point fraction as human-readable percentage."""
-    return "N/A" if value is None or np.isnan(value) else f"{value:.1%}"
+    """Format floating-point fraction as human-readable percentage."""
+    return "N/A" if value is None or pd.isna(value) else f"{value:.1%}"
 
 
 def format_currency(value: float | None) -> str:
-    """Format numerical value as currency ($)."""
-    return "$0.00" if value is None or np.isnan(value) else f"${value:,.2f}"
+    """Format numerical value as USD currency."""
+    return "$0.00" if value is None or pd.isna(value) else f"${value:,.2f}"
 
 
-def build_kpi_card(label: str, value: str, subtext: str = "") -> str:
-    """Return responsive HTML for a clean KPI metric card."""
-    sub_html = f"<div class='kpi-subtext'>{subtext}</div>" if subtext else ""
-    return f"""
-    <div class="kpi-container">
-        <div class="kpi-label">{label}</div>
-        <div class="kpi-value">{value}</div>
-        {sub_html}
-    </div>
+def build_kpi_card(
+    label: str,
+    value: str,
+    subtext: str = "",
+    *,
+    wrap_value: bool = False,
+    muted_subtext: bool = False,
+) -> str:
+    """Return HTML for one escaped KPI metric card."""
+    value_cls = "kpi-value-wrap" if wrap_value else "kpi-value"
+    sub_cls = "kpi-subtext-muted" if muted_subtext else "kpi-subtext"
+    sub_html = f"<div class='{sub_cls}'>{html.escape(subtext)}</div>" if subtext else ""
+    safe_label = html.escape(label)
+    safe_value = html.escape(value)
+    return (
+        f'<div class="kpi-container">'
+        f'<div><div class="kpi-label">{safe_label}</div>'
+        f'<div class="{value_cls}" title="{safe_value}">{safe_value}</div></div>'
+        f"{sub_html}</div>"
+    )
+
+
+def render_kpi_grid(
+    cards: list[dict[str, Any]],
+    *,
+    compact: bool = False,
+) -> None:
+    """Render a responsive equal-height grid of KPI cards."""
+    grid_cls = "kpi-grid-compact" if compact else "kpi-grid"
+    inner = "".join(
+        build_kpi_card(
+            card["label"],
+            card["value"],
+            card.get("subtext", ""),
+            wrap_value=card.get("wrap_value", False),
+            muted_subtext=card.get("muted_subtext", False),
+        )
+        for card in cards
+    )
+    st.markdown(f'<div class="{grid_cls}">{inner}</div>', unsafe_allow_html=True)
+
+
+def apply_clean_chart_layout(
+    fig: go.Figure,
+    *,
+    x_prefix: str = "",
+    y_prefix: str = "",
+    show_legend: bool = True,
+) -> go.Figure:
+    """Apply consistent transparent styling and readable margins to Plotly figures."""
+    layout_kwargs: dict[str, Any] = {
+        "margin": {"l": 20, "r": 20, "t": 48, "b": 24},
+        "paper_bgcolor": "rgba(0,0,0,0)",
+        "plot_bgcolor": "rgba(0,0,0,0)",
+        "showlegend": show_legend,
+        "coloraxis_showscale": False,
+        "title_font_size": 15,
+    }
+    if x_prefix:
+        layout_kwargs["xaxis_tickprefix"] = x_prefix
+    if y_prefix:
+        layout_kwargs["yaxis_tickprefix"] = y_prefix
+    fig.update_layout(**layout_kwargs)
+    fig.update_xaxes(tickangle=0, automargin=True)
+    fig.update_yaxes(automargin=True)
+    return fig
+
+
+# ============================================================================
+# DATA LOADING, NORMALIZATION & CACHED INDEXING
+# ============================================================================
+def _normalize_transactions_df(transactions: pd.DataFrame) -> pd.DataFrame:
+    """Ensure Product_List contains parsed lists (never stringified literals) and valid dates."""
+    if transactions.empty:
+        return transactions
+    df = transactions.copy()
+    if "Product_List" in df.columns:
+        sample_val = df["Product_List"].dropna().iloc[0] if not df["Product_List"].dropna().empty else None
+        if isinstance(sample_val, str) or pd.api.types.is_string_dtype(df["Product_List"]):
+            df["Product_List"] = pd.Series(
+                [parse_products(v) if isinstance(v, str) else (v if isinstance(v, list) else []) for v in df["Product_List"]],
+                index=df.index,
+                dtype=object,
+            )
+    if "Timestamp" in df.columns and not pd.api.types.is_datetime64_any_dtype(df["Timestamp"]):
+        df["Timestamp"] = pd.to_datetime(df["Timestamp"], errors="coerce")
+    return df
+
+
+@st.cache_resource(show_spinner="Loading trained model artifact and transaction data...")
+def get_cached_artifact(model_file: str, modified_time: float) -> dict[str, Any]:
+    """Cache the saved model artifact and normalize transaction list fields."""
+    artifact = load_artifact(model_file)
+    if "transactions" in artifact and isinstance(artifact["transactions"], pd.DataFrame):
+        artifact["transactions"] = _normalize_transactions_df(artifact["transactions"])
+    return artifact
+
+
+def get_active_artifact() -> tuple[dict[str, Any], float]:
+    """Load the active model artifact or stop cleanly with user guidance."""
+    if not MODEL_FILE.exists():
+        st.warning("No pre-trained model artifact found. Use **Train / Update Model** in the sidebar to initialize.")
+        st.stop()
+    mtime = MODEL_FILE.stat().st_mtime
+    try:
+        artifact = get_cached_artifact(str(MODEL_FILE), mtime)
+    except Exception as error:
+        st.error(f"Failed to read model artifact: {error}. Please retrain the model from the sidebar.")
+        st.stop()
+    return artifact, mtime
+
+
+@st.cache_data(show_spinner="Preparing executive dashboard metrics...")
+def get_cached_dashboard_data(_transactions: pd.DataFrame, cache_key: tuple[float, int]) -> dict[str, pd.DataFrame]:
+    """Compute and cache aggregate tables for the Executive Dashboard."""
+    _ = cache_key
+    return dashboard_data(_transactions)
+
+
+@st.cache_data(show_spinner="Indexing customer directory...")
+def get_customer_directory(_transactions: pd.DataFrame, cache_key: tuple[float, int]) -> tuple[list[str], str | None]:
+    """Return sorted unique customers and the top historical spender."""
+    _ = cache_key
+    if _transactions.empty:
+        return [], None
+    all_customers = sorted(_transactions["Customer_Name"].dropna().astype(str).unique().tolist())
+    top_spender = str(_transactions.groupby("Customer_Name")["Total_Cost"].sum().idxmax()) if all_customers else None
+    return all_customers, top_spender
+
+
+@st.cache_data(show_spinner="Building recommendation co-occurrence index...")
+def build_recommender_index(_transactions: pd.DataFrame, cache_key: tuple[float, int]) -> dict[str, Any]:
+    """Precompute popularity, context, and basket co-occurrence once per artifact load."""
+    _ = cache_key
+    popularity: Counter[str] = Counter()
+    context_counts: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+    co_occurrence: dict[str, Counter[str]] = defaultdict(Counter)
+
+    for row in _transactions.itertuples(index=False):
+        basket = list(dict.fromkeys(row.Product_List)) if isinstance(row.Product_List, list) else []
+        if not basket:
+            continue
+        popularity.update(basket)
+        ctx_key = (str(row.City), str(row.Store_Type), str(row.Customer_Category))
+        context_counts[ctx_key].update(basket)
+        for product in basket:
+            co_occurrence[product].update(other for other in basket if other != product)
+
+    max_pop = max(popularity.values(), default=0)
+    popularity_norm = {k: v / max_pop for k, v in popularity.items()} if max_pop else {}
+    return {
+        "popularity_norm": popularity_norm,
+        "context_counts": dict(context_counts),
+        "co_occurrence": dict(co_occurrence),
+        "candidates": set(popularity),
+    }
+
+
+def fast_top_recommendation(
+    customer_history: pd.DataFrame,
+    index_data: dict[str, Any],
+) -> str:
+    """Compute top-1 product recommendation for a customer using the precomputed index."""
+    if customer_history.empty or not index_data["candidates"]:
+        return "N/A"
+    latest = customer_history.iloc[-1]
+    ctx_key = (str(latest["City"]), str(latest["Store_Type"]), str(latest["Customer_Category"]))
+    ctx_counter = index_data["context_counts"].get(ctx_key, Counter())
+    max_ctx = max(ctx_counter.values(), default=0)
+    ctx_norm = {k: v / max_ctx for k, v in ctx_counter.items()} if max_ctx else {}
+
+    personal = Counter(
+        product
+        for basket in customer_history["Product_List"]
+        if isinstance(basket, list)
+        for product in basket
+    )
+    max_pers = max(personal.values(), default=0)
+    pers_norm = {k: v / max_pers for k, v in personal.items()} if max_pers else {}
+
+    latest_basket = set(latest["Product_List"]) if isinstance(latest["Product_List"], list) else set()
+    assoc: Counter[str] = Counter()
+    for prod in latest_basket:
+        assoc.update(index_data["co_occurrence"].get(prod, Counter()))
+    max_assoc = max(assoc.values(), default=0)
+    assoc_norm = {k: v / max_assoc for k, v in assoc.items()} if max_assoc else {}
+
+    pop_norm = index_data["popularity_norm"]
+    best_product = "N/A"
+    best_key: tuple[float, str] = (-1.0, "")
+    for product in index_data["candidates"]:
+        score = round(
+            float(
+                REC_WEIGHT_POPULARITY * pop_norm.get(product, 0.0)
+                + REC_WEIGHT_CONTEXT * ctx_norm.get(product, 0.0)
+                + REC_WEIGHT_PERSONAL * pers_norm.get(product, 0.0)
+                + REC_WEIGHT_ASSOCIATION * assoc_norm.get(product, 0.0)
+            ),
+            3,
+        )
+        # Match recommend_products tie-breaker: higher score, then alphabetical product name
+        if score > best_key[0] or (score == best_key[0] and (not best_key[1] or product < best_key[1])):
+            best_key = (score, product)
+            best_product = product
+    return best_product
+
+
+@st.cache_data(show_spinner="Scoring customer cohort...")
+def compute_batch_cohort(
+    _artifact: dict[str, Any],
+    batch_size: int,
+    cache_key: tuple[float, int],
+) -> pd.DataFrame:
+    """Vectorized cohort scoring for the top-N historical spenders."""
+    transactions: pd.DataFrame = _artifact["transactions"]
+    if transactions.empty:
+        return pd.DataFrame()
+
+    top_names = (
+        transactions.groupby("Customer_Name")["Total_Cost"]
+        .sum()
+        .sort_values(ascending=False)
+        .head(batch_size)
+        .index.tolist()
+    )
+    if not top_names:
+        return pd.DataFrame()
+
+    subset = transactions[transactions["Customer_Name"].isin(top_names)].sort_values("Timestamp")
+    grouped = {name: grp for name, grp in subset.groupby("Customer_Name", sort=False)}
+
+    feature_rows: list[pd.DataFrame] = []
+    meta_rows: list[dict[str, Any]] = []
+    index_data = build_recommender_index(transactions, cache_key)
+
+    seg_lookup: dict[str, str] = {}
+    segmentation = _artifact.get("segmentation")
+    if segmentation and "rfm_df" in segmentation:
+        rfm_sub = segmentation["rfm_df"][segmentation["rfm_df"]["Customer_Name"].isin(top_names)]
+        seg_lookup = dict(zip(rfm_sub["Customer_Name"], rfm_sub["Segment"], strict=True))
+
+    for c_name in top_names:
+        hist = grouped[c_name]
+        f_row, _ = customer_feature_row(hist, c_name)
+        feature_rows.append(f_row)
+        meta_rows.append(
+            {
+                "Customer Name": c_name,
+                "Persona": seg_lookup.get(c_name, "Unassigned"),
+                "Top Recommendation": fast_top_recommendation(hist, index_data),
+                "Historical Orders": int(len(hist)),
+                "Historical Spend ($)": float(hist["Total_Cost"].sum()),
+            }
+        )
+
+    batch_features = pd.concat(feature_rows, ignore_index=True)[FEATURE_COLUMNS]
+    probs = _model_probability(_artifact["model"], batch_features)
+
+    clv_model = _artifact.get("clv_model")
+    if clv_model is not None:
+        try:
+            clv_preds = np.clip(clv_model.predict(batch_features), 0.0, None)
+        except Exception:
+            clv_preds = np.zeros(len(batch_features))
+    else:
+        clv_preds = np.zeros(len(batch_features))
+
+    output_rows: list[dict[str, Any]] = []
+    for idx, meta in enumerate(meta_rows):
+        prob = float(probs[idx])
+        band = "High" if prob >= BAND_HIGH_THRESHOLD else "Medium" if prob >= BAND_MEDIUM_THRESHOLD else "Low"
+        output_rows.append(
+            {
+                "Customer Name": meta["Customer Name"],
+                "Repeat Likelihood": f"{prob:.1%}",
+                "Raw Probability": prob,
+                "Opportunity Band": band,
+                "Projected CLV ($)": round(float(clv_preds[idx]), 2),
+                "Persona": meta["Persona"],
+                "Top Recommendation": meta["Top Recommendation"],
+                "Historical Orders": meta["Historical Orders"],
+                "Historical Spend ($)": meta["Historical Spend ($)"],
+            }
+        )
+    return pd.DataFrame(output_rows)
+
+
+@st.cache_data(show_spinner="Mining FP-Growth association rules...")
+def get_cached_market_basket_rules(
+    _transactions: pd.DataFrame,
+    min_support: float,
+    min_confidence: float,
+    min_lift: float,
+    cache_key: tuple[float, int],
+) -> pd.DataFrame:
+    """Mine association rules with caching."""
+    _ = cache_key
+    return mine_association_rules(
+        _transactions,
+        min_support=min_support,
+        min_confidence=min_confidence,
+        min_lift=min_lift,
+    )
+
+
+@st.cache_data(ttl=15, show_spinner="Loading MLflow experiment history...")
+def get_cached_mlflow_runs() -> pd.DataFrame:
+    """Retrieve historical MLflow runs with short TTL caching."""
+    return get_experiment_runs()
+
+
+# ============================================================================
+# ROUTING & CUSTOM 404 HANDLER
+# ============================================================================
+def detect_invalid_route() -> tuple[str | None, str | None]:
+    """Detect invalid URL paths or invalid route query parameters.
+
+    Returns
+    -------
+    (invalid_route, redirect_target_path)
+        If invalid_route is not None, render the 404 page for that route.
+        If redirect_target_path is not None, switch cleanly to that valid route.
     """
+    raw_url = st.context.url or ""
+    url_path = urlparse(raw_url).path.strip("/")
+
+    if url_path not in VALID_ROUTE_PATHS:
+        return f"/{url_path}", None
+
+    for key in ("page", "route", "tab"):
+        if key in st.query_params:
+            raw_val = str(st.query_params[key]).strip().strip("/")
+            normalized = "" if raw_val == "dashboard" else raw_val
+            if normalized in VALID_ROUTE_PATHS:
+                return None, normalized
+            return f"?{key}={raw_val}", None
+
+    return None, None
+
+
+def render_404_page(invalid_route: str) -> None:
+    """Render a custom, user-friendly 404 Page Not Found screen."""
+    safe_route = html.escape(invalid_route)
+    route_cards_html = "".join(
+        f'<a href="/{html.escape(r["path"])}" target="_self" class="route-card-link">'
+        f'<div style="font-weight:600; font-size:0.92rem; margin-bottom:4px;">{html.escape(r["title"])}</div>'
+        f'<div style="font-size:0.78rem; color:#8892b0; line-height:1.4;">{html.escape(r["desc"])}</div>'
+        f"</a>"
+        for r in ROUTES
+    )
+
+    st.markdown(
+        f"""
+        <div class="error-404-card">
+            <div class="error-404-code">404 · Page Not Found</div>
+            <h1 style="margin:0.25rem 0 0.5rem 0; font-size:1.85rem; font-weight:700;">
+                We couldn&apos;t find that page
+            </h1>
+            <p style="color:#8892b0; font-size:0.95rem; max-width:540px; margin:0 auto 0.75rem auto; line-height:1.55;">
+                The requested route does not match any active view in the Customer Intelligence Platform.
+                Check the URL or jump directly to one of the available platform views below.
+            </p>
+            <div class="error-404-path">Requested route: {safe_route}</div>
+            <div>
+                <a href="/" target="_self" class="nav-cta-primary">Return to Executive Dashboard</a>
+            </div>
+            <div class="route-grid">{route_cards_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 # ============================================================================
-# MAIN APPLICATION CONTROLLER
+# SHARED CHROME: SIDEBAR & HERO BANNER
 # ============================================================================
-def main() -> None:
-    inject_custom_css()
-
-    # ------------------------------------------------------------------------
-    # SIDEBAR: SETUP & RETRAINING CONTROLS
-    # ------------------------------------------------------------------------
+def render_sidebar() -> None:
+    """Render model configuration and retraining controls in the sidebar."""
     with st.sidebar:
         st.subheader("Model Configuration")
         st.caption("Algorithm, forward prediction horizon, and dataset settings.")
@@ -324,7 +847,7 @@ def main() -> None:
             "Classifier",
             options=AVAILABLE_MODELS,
             format_func=lambda k: MODEL_DISPLAY_NAMES.get(k, k),
-            index=2 if "xgboost" in AVAILABLE_MODELS else 0,
+            index=AVAILABLE_MODELS.index("xgboost") if "xgboost" in AVAILABLE_MODELS else 0,
             help="Model used to predict repeat purchase probability.",
         )
 
@@ -350,57 +873,69 @@ def main() -> None:
             "Training Data Sampling",
             options=[0.05, 0.1, 0.25, 0.5, 1.0],
             value=0.1,
-            format_func=lambda x: f"{int(x*100)}% ({'Fast' if x<=0.1 else 'Standard'})",
-            help="Subsample fraction for fast prototyping.",
+            format_func=lambda x: f"{int(x * 100)}% ({'Fast' if x <= 0.1 else 'Standard'})",
+            help="Subsample fraction for fast iteration.",
         )
 
-        upload = st.file_uploader("Upload Dataset (CSV)", type=["csv"], help="Upload an optional custom CSV.")
+        upload = st.file_uploader(
+            "Upload Dataset (CSV)",
+            type=["csv"],
+            help="Upload a custom CSV matching transaction schema or synonyms.",
+        )
 
         train_clicked = st.button("Train / Update Model", type="primary", use_container_width=True)
 
-    # ------------------------------------------------------------------------
-    # MODEL TRAINING TRIGGER
-    # ------------------------------------------------------------------------
-    if train_clicked:
-        source = BytesIO(upload.getvalue()) if upload is not None else DEFAULT_DATASET
-        try:
-            with st.spinner(f"Training {MODEL_DISPLAY_NAMES.get(model_choice, model_choice)} with {sample_rate*100:.0f}% sample..."):
-                train_and_save(
-                    source,
-                    MODEL_FILE,
-                    int(horizon),
-                    model_name=model_choice,
-                    cv_folds=int(cv_folds),
-                    sample_frac=float(sample_rate) if sample_rate < 1.0 else None,
-                    compute_shap=True,
-                )
-            get_cached_artifact.clear()
-            st.success("Model updated successfully.")
-        except (DataQualityError, ValueError, OSError) as error:
-            st.error(f"Training failed: {error}")
+        if train_clicked:
+            if upload is None and not DEFAULT_DATASET.exists():
+                st.error("Default dataset not found on disk. Please upload a valid CSV file.")
+                return
 
-    # Check for trained model file
-    if not MODEL_FILE.exists():
-        st.warning("No pre-trained model artifact found. Please click Train / Update Model in the sidebar to initialize.")
-        st.stop()
+            if upload is not None and upload.size == 0:
+                st.error("The uploaded CSV file is empty. Please choose a valid dataset.")
+                return
 
-    try:
-        artifact = get_cached_artifact(str(MODEL_FILE), MODEL_FILE.stat().st_mtime)
-    except Exception as error:
-        st.error(f"Failed to read model artifact: {error}. Please click Retrain in the sidebar.")
-        st.stop()
+            source: Path | BytesIO = BytesIO(upload.getvalue()) if upload is not None else DEFAULT_DATASET
+            try:
+                with st.spinner(
+                    f"Training {MODEL_DISPLAY_NAMES.get(model_choice, model_choice)} "
+                    f"({int(sample_rate * 100)}% sample)..."
+                ):
+                    train_and_save(
+                        source,
+                        MODEL_FILE,
+                        int(horizon),
+                        model_name=model_choice,
+                        cv_folds=int(cv_folds),
+                        sample_frac=float(sample_rate) if sample_rate < 1.0 else None,
+                        compute_shap=True,
+                    )
+                get_cached_artifact.clear()
+                st.cache_data.clear()
+                st.session_state.pop("customer_select_box", None)
+                st.success("Model updated successfully.")
+                st.rerun()
+            except (DataQualityError, ValueError, OSError) as error:
+                st.error(f"Training failed: {error}")
+            except Exception as error:
+                st.error(f"Unexpected error during training: {error}")
 
+
+def render_hero_banner(artifact: dict[str, Any]) -> None:
+    """Render top summary banner displaying active model metadata from the artifact."""
     transactions = artifact["transactions"]
-    quality = artifact["quality"]
-    summary = artifact["training_summary"]
-
-    # ------------------------------------------------------------------------
-    # HERO BANNER (CLEAN & PROFESSIONAL)
-    # ------------------------------------------------------------------------
-    active_model_name = MODEL_DISPLAY_NAMES.get(artifact.get("model_name", "xgboost"), artifact.get("model_name", "Model"))
-    horizon_days = artifact.get("horizon_days", 365)
-    total_valid_tx = quality.get("valid_rows", len(transactions))
-    trained_timestamp = artifact.get("trained_at", "Recent")
+    quality = artifact.get("quality", {})
+    active_model_name = html.escape(
+        MODEL_DISPLAY_NAMES.get(artifact.get("model_name", "xgboost"), artifact.get("model_name", "Model"))
+    )
+    horizon_days = int(artifact.get("horizon_days", 365))
+    source_rows = int(quality.get("valid_rows", len(transactions)))
+    active_rows = len(transactions)
+    row_chip = (
+        f"Active Sample: {active_rows:,} / {source_rows:,} tx"
+        if active_rows != source_rows
+        else f"Transactions: {active_rows:,}"
+    )
+    trained_timestamp = html.escape(str(artifact.get("trained_at", "Unknown")))
 
     st.markdown(
         f"""
@@ -413,7 +948,7 @@ def main() -> None:
             <div class="hero-chips">
                 <span class="hero-chip">Model: {active_model_name}</span>
                 <span class="hero-chip">Horizon: {horizon_days} Days</span>
-                <span class="hero-chip">Transactions: {total_valid_tx:,}</span>
+                <span class="hero-chip">{row_chip}</span>
                 <span class="hero-chip">Last Trained: {trained_timestamp}</span>
             </div>
         </div>
@@ -421,51 +956,51 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    # ------------------------------------------------------------------------
-    # NAVIGATION TABS (CLEAN TITLES WITHOUT EMOJIS)
-    # ------------------------------------------------------------------------
-    tab_dash, tab_cust, tab_batch, tab_seg, tab_basket, tab_eval, tab_health = st.tabs(
+
+# ============================================================================
+# PAGE 1: EXECUTIVE DASHBOARD
+# ============================================================================
+def page_dashboard() -> None:
+    """Render Executive Dashboard KPIs and interactive Plotly analytics."""
+    artifact, mtime = get_active_artifact()
+    transactions = artifact["transactions"]
+    if transactions.empty:
+        st.warning("No transaction records available in the loaded artifact.")
+        return
+
+    render_hero_banner(artifact)
+    st.subheader("Key Performance Indicators")
+
+    dash_data = get_cached_dashboard_data(transactions, (mtime, len(transactions)))
+    total_rev = float(transactions["Total_Cost"].sum())
+    total_orders = len(transactions)
+    unique_custs = int(transactions["Customer_Name"].nunique())
+    aov = total_rev / total_orders if total_orders > 0 else 0.0
+    repeat_customers = int((transactions.groupby("Customer_Name").size() > 1).sum())
+    repeat_rate = repeat_customers / max(unique_custs, 1)
+
+    render_kpi_grid(
         [
-            "Executive Dashboard",
-            "Customer Profile & Scoring",
-            "Batch Scoring",
-            "Customer Segmentation",
-            "Market Basket Analysis",
-            "Model Governance & SHAP",
-            "Data Quality",
+            {"label": "Total Revenue", "value": format_currency(total_rev), "subtext": "Active dataset volume"},
+            {"label": "Total Orders", "value": f"{total_orders:,}", "subtext": "Processed transactions"},
+            {"label": "Active Customers", "value": f"{unique_custs:,}", "subtext": "Unique profiles"},
+            {"label": "Average Order Value", "value": format_currency(aov), "subtext": "Mean basket size"},
+            {
+                "label": "Repeat Customer Rate",
+                "value": f"{repeat_rate:.1%}",
+                "subtext": f"{repeat_customers:,} repeat buyers",
+            },
         ]
     )
 
-    # ========================================================================
-    # TAB 1: EXECUTIVE DASHBOARD
-    # ========================================================================
-    with tab_dash:
-        st.subheader("Key Performance Indicators")
-        dash_data = dashboard_data(transactions)
-        total_rev = float(transactions["Total_Cost"].sum())
-        total_orders = len(transactions)
-        unique_custs = transactions["Customer_Name"].nunique()
-        aov = total_rev / total_orders if total_orders > 0 else 0.0
-        repeat_rate = quality.get("customers_with_repeat_purchase", 0) / max(unique_custs, 1)
+    st.markdown("---")
 
-        c1, c2, c3, c4, c5 = st.columns(5)
-        with c1:
-            st.markdown(build_kpi_card("Total Revenue", format_currency(total_rev), "Gross volume"), unsafe_allow_html=True)
-        with c2:
-            st.markdown(build_kpi_card("Total Orders", f"{total_orders:,}", "Processed transactions"), unsafe_allow_html=True)
-        with c3:
-            st.markdown(build_kpi_card("Active Customers", f"{unique_custs:,}", "Unique profiles"), unsafe_allow_html=True)
-        with c4:
-            st.markdown(build_kpi_card("Average Order Value", format_currency(aov), "Mean basket size"), unsafe_allow_html=True)
-        with c5:
-            st.markdown(build_kpi_card("Repeat Customer Rate", f"{repeat_rate:.1%}", ">= 2 purchases"), unsafe_allow_html=True)
-
-        st.markdown("---")
-
-        # Visualizations Grid
-        row1_left, row1_right = st.columns([1.4, 1.0])
-        with row1_left:
-            monthly_df = dash_data["monthly"].copy()
+    row1_left, row1_right = st.columns([1.3, 1.0])
+    with row1_left:
+        monthly_df = dash_data["monthly"]
+        if monthly_df.empty:
+            st.info("Insufficient date data for monthly revenue trajectory.")
+        else:
             fig_rev = px.area(
                 monthly_df,
                 x="Transaction_Month",
@@ -473,597 +1008,855 @@ def main() -> None:
                 markers=True,
                 title="Monthly Revenue Trajectory",
                 labels={"Transaction_Month": "Month", "Revenue": "Gross Revenue ($)"},
-                color_discrete_sequence=["#4f46e5"],
+                color_discrete_sequence=["#6366f1"],
             )
-            fig_rev.update_traces(line_shape="spline", fillcolor="rgba(79, 70, 229, 0.12)")
-            fig_rev.update_layout(
-                margin=dict(l=20, r=20, t=40, b=20),
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                yaxis_tickprefix="$",
-                hovermode="x unified",
-            )
+            fig_rev.update_traces(line_shape="spline", fillcolor="rgba(99, 102, 241, 0.16)")
+            apply_clean_chart_layout(fig_rev, y_prefix="$", show_legend=False)
+            fig_rev.update_layout(hovermode="x unified")
             st.plotly_chart(fig_rev, use_container_width=True)
 
-        with row1_right:
-            city_df = dash_data["city"].sort_values("Revenue", ascending=True).tail(8)
+    with row1_right:
+        city_df = dash_data["city"].sort_values("Revenue", ascending=True).tail(8)
+        if city_df.empty:
+            st.info("No metro region data available.")
+        else:
             fig_city = px.bar(
                 city_df,
                 x="Revenue",
                 y="City",
                 orientation="h",
-                title="Revenue by Metro Region",
+                title="Top Metro Regions by Revenue",
                 color="Revenue",
-                color_continuous_scale="Purples",
+                color_continuous_scale=["#818cf8", "#6366f1", "#4f46e5", "#3730a3"],
             )
-            fig_city.update_layout(
-                margin=dict(l=20, r=20, t=40, b=20),
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                xaxis_tickprefix="$",
-                coloraxis_showscale=False,
-            )
+            apply_clean_chart_layout(fig_city, x_prefix="$", show_legend=False)
             st.plotly_chart(fig_city, use_container_width=True)
 
-        row2_left, row2_right = st.columns([1.2, 1.0])
-        with row2_left:
-            top_prod_df = dash_data["products"].sort_values("Times purchased", ascending=False).head(10)
+    row2_left, row2_right = st.columns([1.2, 1.0])
+    with row2_left:
+        top_prod_df = dash_data["products"].sort_values("Times purchased", ascending=True).tail(10)
+        if top_prod_df.empty:
+            st.info("No product purchase frequency data available.")
+        else:
             fig_prod = px.bar(
                 top_prod_df,
-                x="Product",
-                y="Times purchased",
-                title="Top 10 Most Frequently Purchased Products",
+                x="Times purchased",
+                y="Product",
+                orientation="h",
+                title="Top 10 Purchased Products",
                 color="Times purchased",
-                color_continuous_scale="Viridis",
+                color_continuous_scale=["#38bdf8", "#6366f1", "#4338ca"],
             )
-            fig_prod.update_layout(
-                margin=dict(l=20, r=20, t=40, b=20),
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                coloraxis_showscale=False,
-            )
+            apply_clean_chart_layout(fig_prod, show_legend=False)
             st.plotly_chart(fig_prod, use_container_width=True)
 
-        with row2_right:
-            if "Payment_Method" in transactions.columns:
-                pm_counts = transactions["Payment_Method"].value_counts().reset_index()
-                pm_counts.columns = ["Payment Method", "Orders"]
-                fig_pm = px.pie(
-                    pm_counts,
-                    names="Payment Method",
-                    values="Orders",
-                    hole=0.55,
-                    title="Payment Method Breakdown",
-                    color_discrete_sequence=px.colors.qualitative.Pastel,
-                )
-                fig_pm.update_layout(
-                    margin=dict(l=20, r=20, t=40, b=20),
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                )
-                st.plotly_chart(fig_pm, use_container_width=True)
-
-    # ========================================================================
-    # TAB 2: CUSTOMER PROFILE & SCORING
-    # ========================================================================
-    with tab_cust:
-        st.subheader("Customer Profile & Prediction")
-        st.caption("Evaluate repeat purchase probability, forward-looking CLV spend, and personalized recommendations.")
-
-        all_customers = sorted(transactions["Customer_Name"].unique().tolist())
-
-        # Quick selection helpers aligned with selectbox
-        default_idx = 0
-        if "chosen_customer" in st.session_state and st.session_state["chosen_customer"] in all_customers:
-            default_idx = all_customers.index(st.session_state["chosen_customer"])
-
-        col_sel, col_btn1, col_btn2 = st.columns([3, 1, 1], vertical_alignment="bottom")
-        with col_sel:
-            selected_customer = st.selectbox(
-                "Select Customer Profile",
-                options=all_customers,
-                index=default_idx,
-                key="customer_select_box",
+    with row2_right:
+        if "Payment_Method" in transactions.columns:
+            pm_counts = transactions["Payment_Method"].value_counts().reset_index()
+            pm_counts.columns = ["Payment Method", "Orders"]
+            fig_pm = px.pie(
+                pm_counts,
+                names="Payment Method",
+                values="Orders",
+                hole=0.55,
+                title="Payment Method Breakdown",
+                color_discrete_sequence=px.colors.qualitative.Safe,
             )
-        with col_btn1:
-            if st.button("Random Customer", use_container_width=True):
-                st.session_state["chosen_customer"] = random.choice(all_customers)
-                st.rerun()
-        with col_btn2:
-            if st.button("Top Spender", use_container_width=True):
-                top_spender = transactions.groupby("Customer_Name")["Total_Cost"].sum().idxmax()
-                st.session_state["chosen_customer"] = top_spender
-                st.rerun()
+            apply_clean_chart_layout(fig_pm, show_legend=True)
+            st.plotly_chart(fig_pm, use_container_width=True)
+        else:
+            st.info("Payment method column not present in this dataset.")
 
-        # Run Prediction
-        pred_result = predict_customer_purchase(artifact, selected_customer)
-        likelihood = pred_result.get("probability", 0.0)
-        opp_band = pred_result.get("band", "Low")
-        pred_clv = pred_result.get("predicted_clv", 0.0)
-        tx_count = pred_result.get("transaction_count", 0)
-        total_spend = pred_result.get("total_spend", 0.0)
-        last_date = pred_result.get("last_purchase")
 
-        # Segment lookup
-        segment_name = "Standard"
-        if artifact.get("segmentation") and "rfm_df" in artifact["segmentation"]:
-            s_match = artifact["segmentation"]["rfm_df"].loc[
-                artifact["segmentation"]["rfm_df"]["Customer_Name"] == selected_customer, "Segment"
-            ]
-            if not s_match.empty:
-                segment_name = s_match.iloc[0]
+# ============================================================================
+# PAGE 2: CUSTOMER PROFILE & SCORING
+# ============================================================================
+def _set_customer_selection(customer_name: str) -> None:
+    """Button callback to update the active customer selectbox state."""
+    st.session_state["customer_select_box"] = customer_name
 
-        # Band badge styling
-        band_class = "badge-high" if opp_band == "High" else "badge-medium" if opp_band == "Medium" else "badge-low"
-        meter_color = "linear-gradient(90deg, #10b981, #059669)" if likelihood >= 0.6 else "linear-gradient(90deg, #f59e0b, #d97706)" if likelihood >= 0.3 else "linear-gradient(90deg, #64748b, #475569)"
 
-        # Days since last purchase
-        days_ago = (datetime.now() - pd.to_datetime(last_date).to_pydatetime()).days if last_date else 0
+def page_customer_profile() -> None:
+    """Render 360-degree individual customer scoring, SHAP drivers, and recommendations."""
+    artifact, mtime = get_active_artifact()
+    transactions = artifact["transactions"]
+    if transactions.empty:
+        st.warning("No transaction records available.")
+        return
 
-        # Customer Header Card
-        st.markdown(
-            f"""
-            <div class="ui-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
-                    <div>
-                        <div style="display:flex; align-items:center; gap:10px;">
-                            <div style="width:40px; height:40px; border-radius:50%; background:#4f46e5; color:white; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:1rem;">
-                                {selected_customer[:2].upper()}
-                            </div>
-                            <div>
-                                <h3 style="margin:0; font-size:1.25rem; font-weight:700;">{selected_customer}</h3>
-                                <div style="font-size:0.78rem; color:#8892b0;">Account ID: #{hash(selected_customer) % 100000:05d}</div>
-                            </div>
-                        </div>
-                    </div>
-                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                        <span class="badge {band_class}">{opp_band} Opportunity</span>
-                        <span class="badge badge-segment">{segment_name}</span>
-                    </div>
-                </div>
-                <hr style="margin:0.85rem 0; border:0; border-top:1px solid rgba(150,150,160,0.15);">
-                <div style="margin-bottom:0.5rem;">
-                    <div style="display:flex; justify-content:space-between; font-weight:600; font-size:0.85rem;">
-                        <span>Repeat Purchase Probability ({artifact['horizon_days']}-Day Horizon)</span>
-                        <span style="color:#4f46e5;">{likelihood:.1%}</span>
-                    </div>
-                    <div class="meter-wrapper">
-                        <div class="meter-fill" style="width:{min(likelihood*100, 100):.1f}%; background:{meter_color};"></div>
-                    </div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+    render_hero_banner(artifact)
+    st.subheader("Customer Profile & Prediction")
+    st.caption("Evaluate repeat purchase probability, forward-looking CLV spend, and personalized recommendations.")
+
+    all_customers, top_spender = get_customer_directory(transactions, (mtime, len(transactions)))
+    if not all_customers:
+        st.warning("No customer profiles found in the active dataset.")
+        return
+
+    # Ensure session state points to a valid customer in the current dataset
+    if st.session_state.get("customer_select_box") not in all_customers:
+        st.session_state["customer_select_box"] = all_customers[0]
+
+    col_sel, col_btn1, col_btn2 = st.columns([2.4, 1.3, 1.3], vertical_alignment="bottom")
+    with col_sel:
+        selected_customer = st.selectbox(
+            "Select Customer Profile",
+            options=all_customers,
+            key="customer_select_box",
+        )
+    with col_btn1:
+        st.button(
+            "Random Customer",
+            use_container_width=True,
+            on_click=lambda: _set_customer_selection(random.choice(all_customers)),
+        )
+    with col_btn2:
+        st.button(
+            "Top Spender",
+            use_container_width=True,
+            disabled=top_spender is None,
+            on_click=lambda: _set_customer_selection(top_spender) if top_spender else None,
         )
 
-        # 4 Metric Pillars
-        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
-        with col_m1:
-            st.markdown(build_kpi_card("Forecasted Spend (CLV)", format_currency(pred_clv), f"Next {artifact['horizon_days']} days"), unsafe_allow_html=True)
-        with col_m2:
-            st.markdown(build_kpi_card("Historical Spend", format_currency(total_spend), "Cumulative order total"), unsafe_allow_html=True)
-        with col_m3:
-            st.markdown(build_kpi_card("Total Orders", f"{tx_count:,}", "Completed purchases"), unsafe_allow_html=True)
-        with col_m4:
-            last_date_str = last_date.strftime("%d %b %Y") if last_date else "N/A"
-            st.markdown(build_kpi_card("Last Transaction", last_date_str, f"{days_ago} days elapsed"), unsafe_allow_html=True)
+    with st.spinner(f"Scoring profile and generating recommendations for {selected_customer}..."):
+        try:
+            pred_result = predict_customer_purchase(artifact, selected_customer)
+            recommendations = recommend_products(transactions, selected_customer, top_n=5)
+        except KeyError as error:
+            st.error(f"Customer lookup error: {error}")
+            return
+        except Exception as error:
+            st.error(f"Failed to generate prediction for {selected_customer}: {error}")
+            return
 
-        st.markdown("<br>", unsafe_allow_html=True)
+    likelihood = float(pred_result.get("probability", 0.0))
+    opp_band = pred_result.get("band", "Low")
+    pred_clv = float(pred_result.get("predicted_clv", 0.0))
+    tx_count = int(pred_result.get("transaction_count", 0))
+    total_spend = float(pred_result.get("total_spend", 0.0))
+    last_date = pred_result.get("last_purchase")
 
-        # Local Explainability (SHAP Drivers)
-        st.subheader("Key Drivers (SHAP Explainability)")
-        factors_df = pred_result.get("local_factors")
-        if factors_df is not None and not factors_df.empty:
-            driver_cols = st.columns(min(len(factors_df), 4))
-            for i, (_, row) in enumerate(factors_df.head(4).iterrows()):
-                factor_name = row.get("Factor", row.get("Feature", f"Factor #{i+1}"))
-                impact_desc = str(row.get("Impact", ""))
-                magnitude_val = str(row.get("Magnitude", ""))
+    # Latest real profile context from customer's transactions
+    cust_history = transactions.loc[transactions["Customer_Name"] == selected_customer].sort_values("Timestamp")
+    latest_tx = cust_history.iloc[-1]
+    context_summary = " · ".join(
+        str(latest_tx.get(col, ""))
+        for col in ("City", "Store_Type", "Customer_Category")
+        if col in cust_history.columns and pd.notna(latest_tx.get(col))
+    )
 
-                is_positive = (
-                    "higher" in impact_desc.lower()
-                    or "increase" in impact_desc.lower()
-                    or magnitude_val.startswith("+")
-                )
-                badge_style = "color:#10b981;" if is_positive else "color:#ef4444;"
-                direction_tag = "+ Pushes Higher" if is_positive else "- Pushes Lower"
-                mag_html = f"<div style='font-size:0.78rem; color:#64748b;'>Impact: <b>{magnitude_val}</b></div>" if magnitude_val else ""
+    segment_name = "Unassigned"
+    if artifact.get("segmentation") and "rfm_df" in artifact["segmentation"]:
+        rfm_df = artifact["segmentation"]["rfm_df"]
+        s_match = rfm_df.loc[rfm_df["Customer_Name"] == selected_customer, "Segment"]
+        if not s_match.empty:
+            segment_name = str(s_match.iloc[0])
 
-                with driver_cols[i]:
-                    st.markdown(
-                        f"""
-                        <div class="ui-card" style="padding:0.85rem; margin-bottom:0.5rem;">
-                            <div style="font-size:0.72rem; text-transform:uppercase; color:#8892b0; font-weight:600;">Driver #{i+1}</div>
-                            <div style="font-weight:600; font-size:0.9rem; margin:3px 0;">{factor_name}</div>
-                            {mag_html}
-                            <div style="font-size:0.78rem; font-weight:600; margin-top:3px; {badge_style}">
-                                {direction_tag}
-                            </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
-        else:
-            st.info("Local explainability drivers are generated for tree-based models (XGBoost, LightGBM, Random Forest).")
+    band_class = "badge-high" if opp_band == "High" else "badge-medium" if opp_band == "Medium" else "badge-low"
+    meter_color = (
+        "linear-gradient(90deg, #10b981, #059669)"
+        if likelihood >= BAND_HIGH_THRESHOLD
+        else "linear-gradient(90deg, #f59e0b, #d97706)"
+        if likelihood >= BAND_MEDIUM_THRESHOLD
+        else "linear-gradient(90deg, #64748b, #475569)"
+    )
 
-        st.markdown("---")
+    snapshot_max = pd.to_datetime(transactions["Timestamp"].max())
+    if pd.notna(last_date) and pd.notna(snapshot_max):
+        days_since_snapshot = max(0, int((snapshot_max - pd.to_datetime(last_date)).days))
+        recency_subtext = "Latest dataset snapshot date" if days_since_snapshot == 0 else f"{days_since_snapshot:,} days before latest tx"
+        last_date_str = pd.to_datetime(last_date).strftime("%d %b %Y")
+    else:
+        recency_subtext = "Date unavailable"
+        last_date_str = "N/A"
 
-        # Personalized Product Recommendations
-        st.subheader("Personalized Product Recommendations")
-        st.caption("Generated using collaborative item affinity filtering based on past purchase baskets.")
-        recommendations = recommend_products(transactions, selected_customer, top_n=5)
+    safe_name = html.escape(selected_customer)
+    initials = html.escape(selected_customer[:2].upper() or "CU")
+    safe_context = html.escape(context_summary or "Retail Customer Profile")
+    safe_band = html.escape(opp_band)
+    safe_segment = html.escape(segment_name)
+    horizon_days = int(artifact.get("horizon_days", 365))
 
-        if not recommendations.empty:
-            st.dataframe(recommendations, use_container_width=True, hide_index=True)
-            st.download_button(
-                "Export Recommendations (CSV)",
-                data=recommendations.to_csv(index=False).encode("utf-8"),
-                file_name=f"recommendations_{selected_customer.replace(' ', '_').lower()}.csv",
-                mime="text/csv",
-                use_container_width=True,
+    st.markdown(
+        f"""
+        <div class="ui-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                <div style="display:flex; align-items:center; gap:12px;">
+                    <div style="width:42px; height:42px; border-radius:50%; background:#4f46e5; color:#ffffff; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:1rem; flex-shrink:0;">
+                        {initials}
+                    </div>
+                    <div>
+                        <h3 style="margin:0; font-size:1.25rem; font-weight:700;">{safe_name}</h3>
+                        <div style="font-size:0.8rem; color:#8892b0;">{safe_context}</div>
+                    </div>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <span class="badge {band_class}">{safe_band} Opportunity</span>
+                    <span class="badge badge-segment">{safe_segment}</span>
+                </div>
+            </div>
+            <hr style="margin:0.85rem 0; border:0; border-top:1px solid rgba(148,163,184,0.2);">
+            <div style="margin-bottom:0.25rem;">
+                <div style="display:flex; justify-content:space-between; font-weight:600; font-size:0.85rem;">
+                    <span>Repeat Purchase Probability ({horizon_days}-Day Horizon)</span>
+                    <span style="color:#6366f1;">{likelihood:.1%}</span>
+                </div>
+                <div class="meter-wrapper">
+                    <div class="meter-fill" style="width:{min(likelihood * 100, 100):.1f}%; background:{meter_color};"></div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    render_kpi_grid(
+        [
+            {"label": "Forecasted Spend (CLV)", "value": format_currency(pred_clv), "subtext": f"Next {horizon_days} days"},
+            {"label": "Historical Spend", "value": format_currency(total_spend), "subtext": "Cumulative order total"},
+            {"label": "Total Orders", "value": f"{tx_count:,}", "subtext": "Completed purchases"},
+            {
+                "label": "Last Transaction",
+                "value": last_date_str,
+                "subtext": recency_subtext,
+                "wrap_value": True,
+                "muted_subtext": True,
+            },
+        ]
+    )
+
+    st.subheader("Key Drivers (SHAP Explainability)")
+    factors_df = pred_result.get("local_factors")
+    if factors_df is not None and not factors_df.empty:
+        driver_cards_html: list[str] = []
+        for i, (_, row) in enumerate(factors_df.head(4).iterrows()):
+            factor_name = html.escape(str(row.get("Factor", row.get("Feature", f"Factor #{i + 1}"))))
+            impact_desc = str(row.get("Impact", ""))
+            magnitude_val = str(row.get("Magnitude", ""))
+            is_positive = (
+                "higher" in impact_desc.lower()
+                or "increase" in impact_desc.lower()
+                or magnitude_val.startswith("+")
             )
-        else:
-            st.info("No prior transaction affinity detected for this customer. Showing general top sellers.")
+            badge_style = "color:#10b981;" if is_positive else "color:#ef4444;"
+            direction_tag = "+ Pushes Higher" if is_positive else "- Pushes Lower"
+            mag_html = (
+                f"<div style='font-size:0.78rem; color:#8892b0;'>Impact: <b>{html.escape(magnitude_val)}</b></div>"
+                if magnitude_val
+                else ""
+            )
+            driver_cards_html.append(
+                f'<div class="driver-card">'
+                f'<div><div style="font-size:0.72rem; text-transform:uppercase; color:#8892b0; font-weight:600;">Driver #{i + 1}</div>'
+                f'<div style="font-weight:600; font-size:0.9rem; margin:4px 0;">{factor_name}</div></div>'
+                f'<div>{mag_html}<div style="font-size:0.78rem; font-weight:600; margin-top:4px; {badge_style}">{direction_tag}</div></div>'
+                f"</div>"
+            )
+        st.markdown(f'<div class="card-grid-4">{"".join(driver_cards_html)}</div>', unsafe_allow_html=True)
+    else:
+        st.info("Local SHAP explainability drivers are unavailable for the current model or customer record.")
 
-    # ========================================================================
-    # TAB 3: BATCH SCORING
-    # ========================================================================
-    with tab_batch:
-        st.subheader("Batch Customer Scoring")
-        st.caption("Generate multi-customer purchase likelihood scores, projected forward spend (CLV), and assigned personas.")
+    st.markdown("---")
+    st.subheader("Personalized Product Recommendations")
+    st.caption("Ranked using personal repeat affinity, latest basket co-occurrence, store context, and popularity.")
 
-        col_b1, col_b2 = st.columns([2, 1], vertical_alignment="bottom")
-        with col_b1:
-            batch_size = st.slider("Select Cohort Size (Top Spenders)", min_value=10, max_value=250, value=30, step=10)
-        with col_b2:
-            run_batch = st.button("Score Customer Cohort", type="primary", use_container_width=True)
-
-        if run_batch or "batch_cache" not in st.session_state:
-            with st.spinner(f"Scoring top {batch_size} customers..."):
-                top_names = transactions.groupby("Customer_Name")["Total_Cost"].sum().sort_values(ascending=False).head(batch_size).index.tolist()
-                rows = []
-                for c_name in top_names:
-                    res = predict_customer_purchase(artifact, c_name)
-                    c_seg = "Standard"
-                    if artifact.get("segmentation"):
-                        rfm_df = artifact["segmentation"]["rfm_df"]
-                        match = rfm_df.loc[rfm_df["Customer_Name"] == c_name, "Segment"]
-                        if not match.empty:
-                            c_seg = match.iloc[0]
-
-                    recs = recommend_products(transactions, c_name, top_n=1)
-                    top_prod = recs["Recommended product"].iloc[0] if not recs.empty else "N/A"
-
-                    rows.append({
-                        "Customer Name": c_name,
-                        "Repeat Likelihood": f"{res['probability']:.1%}",
-                        "Raw Probability": res["probability"],
-                        "Opportunity Band": res["band"],
-                        "Projected CLV ($)": res.get("predicted_clv", 0.0),
-                        "Persona": c_seg,
-                        "Top Recommendation": top_prod,
-                        "Historical Orders": res["transaction_count"],
-                        "Historical Spend ($)": res["total_spend"],
-                    })
-                st.session_state["batch_cache"] = pd.DataFrame(rows)
-
-        batch_df = st.session_state["batch_cache"]
-
-        tot_clv_forecast = batch_df["Projected CLV ($)"].sum()
-        avg_prob = batch_df["Raw Probability"].mean()
-        high_opp_count = (batch_df["Opportunity Band"] == "High").sum()
-
-        bc1, bc2, bc3 = st.columns(3)
-        with bc1:
-            st.markdown(build_kpi_card("Total Cohort Forecast (CLV)", format_currency(tot_clv_forecast), "Aggregate projected forward spend"), unsafe_allow_html=True)
-        with bc2:
-            st.markdown(build_kpi_card("Cohort Mean Likelihood", f"{avg_prob:.1%}", "Average repeat probability"), unsafe_allow_html=True)
-        with bc3:
-            st.markdown(build_kpi_card("High Opportunity Count", f"{high_opp_count} / {len(batch_df)}", "Target customers"), unsafe_allow_html=True)
-
-        st.markdown("<br>", unsafe_allow_html=True)
-
-        display_df = batch_df.copy()
-        display_df["Projected CLV ($)"] = display_df["Projected CLV ($)"].apply(lambda x: f"${x:,.2f}")
-        display_df["Historical Spend ($)"] = display_df["Historical Spend ($)"].apply(lambda x: f"${x:,.2f}")
-        display_df = display_df.drop(columns=["Raw Probability"])
-
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
-
+    if not recommendations.empty:
+        st.dataframe(
+            recommendations,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Recommended product": st.column_config.TextColumn("Recommended Product", width="medium"),
+                "Recommendation score": st.column_config.NumberColumn("Affinity Score", format="%.3f", width="small"),
+                "Why it is recommended": st.column_config.TextColumn("Rationale", width="large"),
+            },
+        )
+        safe_slug = "".join(ch if ch.isalnum() else "_" for ch in selected_customer.lower()).strip("_") or "customer"
         st.download_button(
-            "Download Scored Portfolio (CSV)",
-            data=display_df.to_csv(index=False).encode("utf-8"),
-            file_name="retail_batch_scoring.csv",
+            "Export Recommendations (CSV)",
+            data=recommendations.to_csv(index=False).encode("utf-8"),
+            file_name=f"recommendations_{safe_slug}.csv",
             mime="text/csv",
             use_container_width=True,
         )
+    else:
+        st.info("No product recommendations could be computed for this customer.")
 
-    # ========================================================================
-    # TAB 4: CUSTOMER SEGMENTATION (RFM + PCA)
-    # ========================================================================
-    with tab_seg:
-        st.subheader("Customer Segmentation (RFM + K-Means)")
-        st.caption("Behavioral clustering categorizing customers by Recency, Frequency, and Monetary value.")
 
-        segmentation = artifact.get("segmentation")
-        if segmentation is not None:
-            rfm_df = segmentation["rfm_df"]
-            summary_df = segmentation["segment_summary"]
+# ============================================================================
+# PAGE 3: BATCH SCORING
+# ============================================================================
+def page_batch_scoring() -> None:
+    """Render vectorized multi-customer cohort scoring and CSV export."""
+    artifact, mtime = get_active_artifact()
+    transactions = artifact["transactions"]
+    if transactions.empty:
+        st.warning("No transaction records available.")
+        return
 
-            # Persona Strategy Cards
-            st.markdown("##### Customer Segment Profiles & Strategy")
-            p_col1, p_col2, p_col3, p_col4 = st.columns(4)
-            with p_col1:
-                st.markdown(
-                    """
-                    <div class="persona-card" style="background:rgba(16, 185, 129, 0.06); border-color:#10b981;">
-                        <div>
-                            <div style="font-size:1.1rem; font-weight:700; color:#10b981;">Champions</div>
-                            <div style="font-size:0.78rem; color:#8892b0; margin:3px 0;">High spend, frequent, recent</div>
-                            <div style="font-size:0.8rem; margin-top:6px;"><b>Strategy:</b> VIP reward programs and exclusive early access.</div>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-            with p_col2:
-                st.markdown(
-                    """
-                    <div class="persona-card" style="background:rgba(99, 102, 241, 0.06); border-color:#6366f1;">
-                        <div>
-                            <div style="font-size:1.1rem; font-weight:700; color:#6366f1;">Loyal Customers</div>
-                            <div style="font-size:0.78rem; color:#8892b0; margin:3px 0;">Consistent cadence & spend</div>
-                            <div style="font-size:0.8rem; margin-top:6px;"><b>Strategy:</b> Cross-sell premium categories and loyalty rewards.</div>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-            with p_col3:
-                st.markdown(
-                    """
-                    <div class="persona-card" style="background:rgba(245, 158, 11, 0.06); border-color:#f59e0b;">
-                        <div>
-                            <div style="font-size:1.1rem; font-weight:700; color:#f59e0b;">Potential Loyalists</div>
-                            <div style="font-size:0.78rem; color:#8892b0; margin:3px 0;">Recent buyers, moderate basket</div>
-                            <div style="font-size:0.8rem; margin-top:6px;"><b>Strategy:</b> Category bundles and targeted engagement offers.</div>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-            with p_col4:
-                st.markdown(
-                    """
-                    <div class="persona-card" style="background:rgba(239, 68, 68, 0.06); border-color:#ef4444;">
-                        <div>
-                            <div style="font-size:1.1rem; font-weight:700; color:#ef4444;">At Risk</div>
-                            <div style="font-size:0.78rem; color:#8892b0; margin:3px 0;">High lapsed days (recency)</div>
-                            <div style="font-size:0.8rem; margin-top:6px;"><b>Strategy:</b> Re-activation incentives and feedback surveys.</div>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+    render_hero_banner(artifact)
+    st.subheader("Batch Customer Scoring")
+    st.caption("Score top historical spenders for repeat purchase likelihood, projected forward CLV, and target personas.")
 
-            st.markdown("<br>", unsafe_allow_html=True)
+    max_unique = max(10, min(250, int(transactions["Customer_Name"].nunique())))
+    col_b1, col_b2 = st.columns([2.2, 1.0], vertical_alignment="bottom")
+    with col_b1:
+        batch_size = st.slider(
+            "Select Cohort Size (Top Spenders)",
+            min_value=10,
+            max_value=max_unique,
+            value=min(30, max_unique),
+            step=10 if max_unique >= 20 else 1,
+        )
+    with col_b2:
+        refresh_clicked = st.button("Score Customer Cohort", type="primary", use_container_width=True)
 
-            sc_left, sc_right = st.columns(2)
-            with sc_left:
-                fig_pca = px.scatter(
-                    rfm_df.head(2500),
-                    x="PCA1",
-                    y="PCA2",
-                    color="Segment",
-                    hover_name="Customer_Name",
-                    hover_data={"Recency": True, "Frequency": True, "Monetary": ":$.2f", "PCA1": False, "PCA2": False},
-                    title="2D Latent Cluster Space (PCA Projection)",
-                    color_discrete_sequence=px.colors.qualitative.Safe,
-                )
-                fig_pca.update_layout(
-                    margin=dict(l=20, r=20, t=40, b=20),
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                )
-                st.plotly_chart(fig_pca, use_container_width=True)
+    if refresh_clicked:
+        compute_batch_cohort.clear()
 
-            with sc_right:
-                fig_rfm = px.scatter(
-                    rfm_df.head(2500),
-                    x="Recency",
-                    y="Monetary",
-                    size="Frequency",
-                    color="Segment",
-                    hover_name="Customer_Name",
-                    title="Recency vs. Total Spend (Bubble Size = Frequency)",
-                    labels={"Recency": "Days Since Last Purchase", "Monetary": "Total Spend ($)"},
-                    color_discrete_sequence=px.colors.qualitative.Safe,
-                )
-                fig_rfm.update_layout(
-                    margin=dict(l=20, r=20, t=40, b=20),
-                    paper_bgcolor="rgba(0,0,0,0)",
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    yaxis_tickprefix="$",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                )
-                st.plotly_chart(fig_rfm, use_container_width=True)
+    try:
+        batch_df = compute_batch_cohort(artifact, int(batch_size), (mtime, len(transactions)))
+    except Exception as error:
+        st.error(f"Batch scoring failed: {error}")
+        return
 
-            st.markdown("##### Segment Mean Metrics")
-            st.dataframe(summary_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("Segmentation model not present in active artifact. Please trigger retraining from the sidebar.")
+    if batch_df.empty:
+        st.info("No customer records available to score.")
+        return
 
-    # ========================================================================
-    # TAB 5: MARKET BASKET ANALYSIS (CROSS-SELL)
-    # ========================================================================
-    with tab_basket:
-        st.subheader("Market Basket Analysis & Cross-Sell")
-        st.caption("Frequent item combinations and complementary product affinities using Support, Confidence, and Lift.")
+    tot_clv_forecast = float(batch_df["Projected CLV ($)"].sum())
+    avg_prob = float(batch_df["Raw Probability"].mean())
+    high_opp_count = int((batch_df["Opportunity Band"] == "High").sum())
 
-        rules_df = artifact.get("market_basket")
-        if rules_df is not None and not rules_df.empty:
-            mb1, mb2, mb3 = st.columns(3)
-            with mb1:
-                st.markdown(build_kpi_card("Mined Association Rules", f"{len(rules_df):,}", "Discovered affinities"), unsafe_allow_html=True)
-            with mb2:
-                st.markdown(build_kpi_card("Peak Affinity Lift", f"{rules_df['Lift'].max():.2f}x", "Max correlation vs chance"), unsafe_allow_html=True)
-            with mb3:
-                st.markdown(build_kpi_card("Mean Confidence", f"{rules_df['Confidence'].mean():.1%}", "Conditional probability"), unsafe_allow_html=True)
+    render_kpi_grid(
+        [
+            {"label": "Total Cohort Forecast (CLV)", "value": format_currency(tot_clv_forecast), "subtext": "Projected forward spend"},
+            {"label": "Cohort Mean Likelihood", "value": f"{avg_prob:.1%}", "subtext": "Average repeat probability"},
+            {"label": "High Opportunity Count", "value": f"{high_opp_count} / {len(batch_df)}", "subtext": "High-band customers"},
+        ]
+    )
 
-            st.markdown("---")
+    display_df = batch_df.drop(columns=["Raw Probability"]).copy()
+    st.dataframe(
+        display_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Projected CLV ($)": st.column_config.NumberColumn("Projected CLV ($)", format="$%.2f"),
+            "Historical Spend ($)": st.column_config.NumberColumn("Historical Spend ($)", format="$%.2f"),
+        },
+    )
 
-            # Smart Cart Simulator
-            st.subheader("Cart Cross-Sell Simulator")
-            st.caption("Select items in an active cart to simulate instant complementary product recommendations.")
+    csv_df = display_df.copy()
+    csv_df["Projected CLV ($)"] = csv_df["Projected CLV ($)"].map(lambda x: f"{x:.2f}")
+    csv_df["Historical Spend ($)"] = csv_df["Historical Spend ($)"].map(lambda x: f"{x:.2f}")
+    st.download_button(
+        "Download Scored Portfolio (CSV)",
+        data=csv_df.to_csv(index=False).encode("utf-8"),
+        file_name="retail_batch_scoring.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
 
-            all_products = sorted(list({p for basket in transactions["Product_List"] for p in basket}))
-            default_cart = all_products[:2] if len(all_products) >= 2 else all_products
 
-            cart_selection = st.multiselect(
-                "Active Items in Cart",
-                options=all_products,
-                default=default_cart,
+# ============================================================================
+# PAGE 4: CUSTOMER SEGMENTATION (RFM + PCA)
+# ============================================================================
+def _segment_style_and_strategy(segment_name: str) -> tuple[str, str, str]:
+    """Match an actual K-Means segment name to accent styling and marketing strategy."""
+    lowered = segment_name.lower()
+    for prefix, accent, bg, strategy in SEGMENT_STRATEGY_MAP:
+        if prefix in lowered:
+            return accent, bg, strategy
+    return "#64748b", "rgba(100, 116, 139, 0.08)", "Monitor purchase cadence and tailor seasonal category offers."
+
+
+def page_segmentation() -> None:
+    """Render RFM K-Means personas, cluster quality KPIs, and PCA visualizations."""
+    artifact, _ = get_active_artifact()
+    render_hero_banner(artifact)
+
+    st.subheader("Customer Segmentation (RFM + K-Means)")
+    st.caption("Unsupervised behavioral clustering based on Recency, Frequency, and Monetary value.")
+
+    segmentation = artifact.get("segmentation")
+    if not segmentation or "rfm_df" not in segmentation or "segment_summary" not in segmentation:
+        st.info("Segmentation model not present in the active artifact. Click Train / Update Model in the sidebar.")
+        return
+
+    with st.spinner("Rendering customer segments and PCA cluster plots..."):
+        rfm_df: pd.DataFrame = segmentation["rfm_df"]
+        summary_df: pd.DataFrame = segmentation["segment_summary"].sort_values("Avg_Total_Spend", ascending=False)
+        sil_score = float(segmentation.get("silhouette_score", 0.0))
+
+        render_kpi_grid(
+            [
+                {"label": "Segmented Customers", "value": f"{len(rfm_df):,}", "subtext": "Clustered RFM sample"},
+                {"label": "Behavioral Segments", "value": f"{len(summary_df):,}", "subtext": "K-Means clusters"},
+                {"label": "Silhouette Score", "value": f"{sil_score:.3f}", "subtext": "Cluster separation quality"},
+            ]
+        )
+
+        st.markdown("##### Discovered Segment Profiles & Strategy")
+        persona_cards_html: list[str] = []
+        for _, row in summary_df.iterrows():
+            seg_name = str(row["Segment"])
+            accent, bg, strategy = _segment_style_and_strategy(seg_name)
+            cust_cnt = int(row["Customer_Count"])
+            avg_spend = float(row["Avg_Total_Spend"])
+            avg_freq = float(row["Avg_Frequency"])
+            avg_rec = float(row["Avg_Recency_Days"])
+            persona_cards_html.append(
+                f'<div class="persona-card" style="background:{bg}; border-color:{accent};">'
+                f'<div>'
+                f'<div style="font-size:1.05rem; font-weight:700; color:{accent};">{html.escape(seg_name)}</div>'
+                f'<div style="font-size:0.78rem; color:#8892b0; margin:4px 0;">'
+                f'{cust_cnt:,} customers · Avg Spend {format_currency(avg_spend)} · '
+                f'{avg_freq:.2f} orders · {avg_rec:.0f}d recency</div>'
+                f"</div>"
+                f'<div style="font-size:0.8rem; line-height:1.4;"><b>Strategy:</b> {html.escape(strategy)}</div>'
+                f"</div>"
+            )
+        st.markdown(f'<div class="card-grid-4">{"".join(persona_cards_html)}</div>', unsafe_allow_html=True)
+
+        plot_df = rfm_df.sample(n=min(2500, len(rfm_df)), random_state=42) if len(rfm_df) > 2500 else rfm_df
+        if len(rfm_df) > 2500:
+            st.caption(f"Scatter charts display a representative sample of {len(plot_df):,} of {len(rfm_df):,} segmented customers.")
+
+        sc_left, sc_right = st.columns(2)
+        with sc_left:
+            fig_pca = px.scatter(
+                plot_df,
+                x="PCA1",
+                y="PCA2",
+                color="Segment",
+                hover_name="Customer_Name",
+                hover_data={"Recency": True, "Frequency": True, "Monetary": ":$.2f", "PCA1": False, "PCA2": False},
+                title="2D Latent Cluster Space (PCA Projection)",
+                color_discrete_sequence=px.colors.qualitative.Safe,
+            )
+            apply_clean_chart_layout(fig_pca, show_legend=True)
+            st.plotly_chart(fig_pca, use_container_width=True)
+
+        with sc_right:
+            fig_rfm = px.scatter(
+                plot_df,
+                x="Recency",
+                y="Monetary",
+                size="Frequency",
+                color="Segment",
+                hover_name="Customer_Name",
+                title="Recency vs. Total Spend (Size = Frequency)",
+                labels={"Recency": "Days Since Last Purchase", "Monetary": "Total Spend ($)"},
+                color_discrete_sequence=px.colors.qualitative.Safe,
+            )
+            apply_clean_chart_layout(fig_rfm, y_prefix="$", show_legend=True)
+            st.plotly_chart(fig_rfm, use_container_width=True)
+
+        st.markdown("##### Segment Mean Metrics")
+        st.dataframe(
+            summary_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Customer_Count": st.column_config.NumberColumn("Customers", format="%d"),
+                "Avg_Recency_Days": st.column_config.NumberColumn("Avg Recency (Days)", format="%.1f"),
+                "Avg_Frequency": st.column_config.NumberColumn("Avg Orders", format="%.2f"),
+                "Avg_Total_Spend": st.column_config.NumberColumn("Avg Spend ($)", format="$%.2f"),
+                "Avg_Order_Value": st.column_config.NumberColumn("Avg Order Value ($)", format="$%.2f"),
+            },
+        )
+
+
+# ============================================================================
+# PAGE 5: MARKET BASKET ANALYSIS
+# ============================================================================
+def page_market_basket() -> None:
+    """Render FP-Growth association rule miner and cart cross-sell simulator."""
+    artifact, mtime = get_active_artifact()
+    transactions = artifact["transactions"]
+    render_hero_banner(artifact)
+
+    st.subheader("Market Basket Analysis & Cross-Sell")
+    st.caption("Discover frequent co-occurring items and complementary cross-sell affinities using FP-Growth.")
+
+    if transactions.empty:
+        st.warning("No transaction baskets available.")
+        return
+
+    precomputed_rules = artifact.get("market_basket")
+    has_precomputed = isinstance(precomputed_rules, pd.DataFrame) and not precomputed_rules.empty
+
+    with st.expander("Association Rule Mining Thresholds", expanded=not has_precomputed):
+        t_col1, t_col2, t_col3 = st.columns(3)
+        with t_col1:
+            min_support = st.slider(
+                "Minimum Support",
+                min_value=0.001,
+                max_value=0.020,
+                value=0.005 if has_precomputed else 0.002,
+                step=0.001,
+                format="%.3f",
+            )
+        with t_col2:
+            min_confidence = st.slider(
+                "Minimum Confidence",
+                min_value=0.02,
+                max_value=0.50,
+                value=0.10 if has_precomputed else 0.05,
+                step=0.01,
+                format="%.2f",
+            )
+        with t_col3:
+            min_lift_threshold = st.slider(
+                "Minimum Lift",
+                min_value=1.00,
+                max_value=2.00,
+                value=1.02 if has_precomputed else 1.01,
+                step=0.01,
+                format="%.2f",
             )
 
-            if cart_selection:
-                cross_sells = get_basket_cross_sell(rules_df, cart_selection, top_n=5)
-                if not cross_sells.empty:
-                    st.success(f"Found {len(cross_sells)} complementary product(s) based on mined historical baskets:")
-                    st.dataframe(cross_sells, use_container_width=True, hide_index=True)
-                else:
-                    st.info("No strong affinity association found for this exact combination. Try selecting other popular grocery items.")
+    use_precomputed = (
+        has_precomputed
+        and abs(min_support - 0.005) < 1e-6
+        and abs(min_confidence - 0.10) < 1e-6
+        and abs(min_lift_threshold - 1.02) < 1e-6
+    )
+    if use_precomputed:
+        rules_df = precomputed_rules
+    else:
+        rules_df = get_cached_market_basket_rules(
+            transactions,
+            float(min_support),
+            float(min_confidence),
+            float(min_lift_threshold),
+            (mtime, len(transactions)),
+        )
 
-            st.markdown("---")
-            st.subheader("Association Rules Catalog")
-            min_lift = st.slider("Filter by Minimum Lift Multiplier", min_value=1.0, max_value=float(rules_df["Lift"].max()), value=1.02, step=0.01)
-            filtered_rules = rules_df[rules_df["Lift"] >= min_lift]
-            st.dataframe(filtered_rules, use_container_width=True, hide_index=True)
-        else:
-            st.info("Market basket rules not computed. Train with a larger sample to mine association rules.")
-
-    # ========================================================================
-    # TAB 6: MODEL GOVERNANCE & SHAP EXPLAINABILITY
-    # ========================================================================
-    with tab_eval:
-        st.subheader("Model Evaluation & Governance")
-        st.caption("Holdout classification metrics, stratified cross-validation, global SHAP values, and MLflow run history.")
-
-        # Holdout Metrics Grid
-        st.markdown("##### Holdout Evaluation Metrics")
-        m_col1, m_col2, m_col3, m_col4, m_col5, m_col6 = st.columns(6)
-        with m_col1:
-            st.markdown(build_kpi_card("Accuracy", format_percent(summary.get("accuracy")), "Holdout score"), unsafe_allow_html=True)
-        with m_col2:
-            st.markdown(build_kpi_card("ROC-AUC", format_percent(summary.get("roc_auc")), "Discrimination power"), unsafe_allow_html=True)
-        with m_col3:
-            st.markdown(build_kpi_card("Precision", format_percent(summary.get("precision")), "Positive accuracy"), unsafe_allow_html=True)
-        with m_col4:
-            st.markdown(build_kpi_card("Recall", format_percent(summary.get("recall")), "Sensitivity"), unsafe_allow_html=True)
-        with m_col5:
-            st.markdown(build_kpi_card("F1-Score", format_percent(summary.get("f1_score")), "Harmonic mean"), unsafe_allow_html=True)
-        with m_col6:
-            st.markdown(build_kpi_card("Avg Precision", format_percent(summary.get("average_precision")), "PR curve AUC"), unsafe_allow_html=True)
-
-        if summary.get("is_low_confidence"):
-            st.warning("Notice: This dataset has a low positive repeat rate. Consider training with a longer horizon.")
+    if rules_df is not None and not rules_df.empty:
+        render_kpi_grid(
+            [
+                {"label": "Mined Association Rules", "value": f"{len(rules_df):,}", "subtext": "Discovered affinities"},
+                {"label": "Peak Affinity Lift", "value": f"{rules_df['Lift'].max():.2f}x", "subtext": "Max correlation vs chance"},
+                {"label": "Mean Confidence", "value": f"{rules_df['Confidence'].mean():.1%}", "subtext": "Conditional probability"},
+            ]
+        )
 
         st.markdown("---")
+        st.subheader("Cart Cross-Sell Simulator")
+        st.caption("Select items in an active cart to surface complementary cross-sell recommendations.")
 
-        # 5-Fold Cross-Validation Section
-        if "cv" in summary:
-            st.markdown("##### 5-Fold Stratified Cross-Validation")
-            cv = summary["cv"]
-            cv_df = pd.DataFrame(cv["fold_metrics"]).rename(columns={
-                "fold": "Fold", "accuracy": "Accuracy", "precision": "Precision",
-                "recall": "Recall", "f1_score": "F1", "roc_auc": "ROC-AUC", "average_precision": "Avg Precision",
-            })
-            st.dataframe(cv_df, use_container_width=True, hide_index=True)
+        all_products = sorted(
+            {
+                product
+                for basket in transactions["Product_List"]
+                if isinstance(basket, list)
+                for product in basket
+            }
+        )
+        # Seed default cart with the top rule's antecedent so cross-sell suggestions appear immediately
+        top_antecedent = [item.strip() for item in str(rules_df.iloc[0]["Antecedent"]).split(",")]
+        default_cart = [item for item in top_antecedent if item in all_products]
+        if not default_cart:
+            default_cart = all_products[:1]
 
-            mean_s = {k: f"{v:.4f}" for k, v in cv["mean"].items() if v is not None}
-            std_s = {k: f"+/-{v:.4f}" for k, v in cv["std"].items() if v is not None}
+        cart_selection = st.multiselect(
+            "Active Items in Cart",
+            options=all_products,
+            default=default_cart,
+        )
+
+        if cart_selection:
+            with st.spinner("Matching cart items against association rules..."):
+                cross_sells = get_basket_cross_sell(rules_df, cart_selection, top_n=5)
+            if not cross_sells.empty:
+                st.success(f"Found {len(cross_sells)} complementary product(s) from mined baskets:")
+                st.dataframe(cross_sells, use_container_width=True, hide_index=True)
+            else:
+                st.info("No affinity rules matched this exact cart combination. Try adding or swapping items.")
+        else:
+            st.info("Select one or more items above to simulate cart cross-sell suggestions.")
+
+        st.markdown("---")
+        st.subheader("Association Rules Catalog")
+        max_lift = max(float(rules_df["Lift"].max()), float(min_lift_threshold) + 0.05)
+        filter_lift = st.slider(
+            "Filter Catalog by Minimum Lift Multiplier",
+            min_value=1.00,
+            max_value=round(max_lift, 2),
+            value=min(float(min_lift_threshold), round(max_lift, 2)),
+            step=0.01,
+        )
+        filtered_rules = rules_df[rules_df["Lift"] >= filter_lift]
+        st.dataframe(filtered_rules, use_container_width=True, hide_index=True)
+    else:
+        st.info(
+            "No association rules met the selected support, confidence, and lift thresholds. "
+            "Try lowering Minimum Support or Minimum Confidence above."
+        )
+
+
+# ============================================================================
+# PAGE 6: MODEL GOVERNANCE & SHAP EXPLAINABILITY
+# ============================================================================
+def page_model_governance() -> None:
+    """Render classification metrics, CV summary, global SHAP plots, CLV, and MLflow runs."""
+    artifact, _ = get_active_artifact()
+    summary = artifact.get("training_summary", {})
+    render_hero_banner(artifact)
+
+    st.subheader("Model Evaluation & Governance")
+    st.caption("Holdout classification metrics, cross-validation, global SHAP feature importance, and MLflow run history.")
+
+    st.markdown("##### Holdout Evaluation Metrics")
+    render_kpi_grid(
+        [
+            {"label": "Accuracy", "value": format_percent(summary.get("accuracy")), "subtext": "Holdout score"},
+            {"label": "ROC-AUC", "value": format_percent(summary.get("roc_auc")), "subtext": "Discrimination power"},
+            {"label": "Precision", "value": format_percent(summary.get("precision")), "subtext": "Positive accuracy"},
+            {"label": "Recall", "value": format_percent(summary.get("recall")), "subtext": "Sensitivity"},
+            {"label": "F1-Score", "value": format_percent(summary.get("f1_score")), "subtext": "Harmonic mean"},
+            {"label": "Avg Precision", "value": format_percent(summary.get("average_precision")), "subtext": "PR curve AUC"},
+        ],
+        compact=True,
+    )
+
+    if summary.get("evaluation_note"):
+        st.caption(str(summary["evaluation_note"]))
+
+    if summary.get("is_low_confidence"):
+        st.warning("This dataset has a sparse positive repeat rate. Consider training with a longer horizon.")
+
+    st.markdown("---")
+    st.markdown("##### Stratified Cross-Validation")
+    if "cv" in summary and summary["cv"].get("fold_metrics"):
+        cv = summary["cv"]
+        cv_df = pd.DataFrame(cv["fold_metrics"]).rename(
+            columns={
+                "fold": "Fold",
+                "accuracy": "Accuracy",
+                "precision": "Precision",
+                "recall": "Recall",
+                "f1_score": "F1",
+                "roc_auc": "ROC-AUC",
+                "average_precision": "Avg Precision",
+            }
+        )
+        st.dataframe(cv_df, use_container_width=True, hide_index=True)
+
+        mean_s = {k: f"{v:.4f}" for k, v in cv.get("mean", {}).items() if v is not None}
+        std_s = {k: f"+/-{v:.4f}" for k, v in cv.get("std", {}).items() if v is not None}
+        if mean_s:
             agg_df = pd.DataFrame([mean_s, std_s], index=["Fold Mean", "Fold Std"])
             st.dataframe(agg_df, use_container_width=True)
+    else:
+        st.info(
+            "Cross-validation was skipped (`0` folds) for the active artifact. "
+            "Set Cross-Validation Folds > 1 in the sidebar and click Train / Update Model to generate fold metrics."
+        )
 
-        # Global SHAP Explainability
-        if artifact.get("shap"):
-            st.markdown("##### Global Feature Importance (SHAP)")
-            shap_data = artifact["shap"]
+    st.markdown("---")
+    st.markdown("##### Global Feature Importance (SHAP)")
+    shap_data = artifact.get("shap")
+    if shap_data and shap_data.get("error"):
+        st.warning(f"SHAP explanation computation encountered an issue: {shap_data['error']}")
+    elif shap_data:
+        bar_path = shap_data.get("bar_plot_path")
+        summary_path = shap_data.get("summary_plot_path")
+        bar_exists = bool(bar_path and Path(bar_path).exists())
+        summary_exists = bool(summary_path and Path(summary_path).exists())
+
+        if bar_exists or summary_exists:
             sh_left, sh_right = st.columns(2)
             with sh_left:
-                if shap_data.get("bar_plot_path") and Path(shap_data["bar_plot_path"]).exists():
-                    st.image(shap_data["bar_plot_path"], caption="Global Feature Importance (Mean |SHAP|)", use_container_width=True)
-                elif "importance_df" in shap_data and not shap_data["importance_df"].empty:
-                    st.dataframe(shap_data["importance_df"], use_container_width=True, hide_index=True)
+                if bar_exists:
+                    st.image(str(bar_path), caption="Global Feature Importance (Mean |SHAP|)", use_container_width=True)
             with sh_right:
-                if shap_data.get("summary_plot_path") and Path(shap_data["summary_plot_path"]).exists():
-                    st.image(shap_data["summary_plot_path"], caption="SHAP Beeswarm Distribution Plot", use_container_width=True)
+                if summary_exists:
+                    st.image(str(summary_path), caption="SHAP Beeswarm Distribution Plot", use_container_width=True)
+        elif "importance_df" in shap_data and not shap_data["importance_df"].empty:
+            imp_df = shap_data["importance_df"].head(15).sort_values("Mean_Abs_SHAP", ascending=True)
+            fig_imp = px.bar(
+                imp_df,
+                x="Mean_Abs_SHAP",
+                y="Feature",
+                orientation="h",
+                title="Top 15 Features by Mean |SHAP|",
+                color_discrete_sequence=["#6366f1"],
+            )
+            apply_clean_chart_layout(fig_imp, show_legend=False)
+            st.plotly_chart(fig_imp, use_container_width=True)
+    else:
+        st.info("No global SHAP data is present in the active artifact.")
 
-        # CLV Regressor Summary
-        if artifact.get("clv_summary"):
-            st.markdown("##### Forward Spend Regressor (CLV)")
-            clv_s = artifact["clv_summary"]
-            clv_c1, clv_c2, clv_c3, clv_c4 = st.columns(4)
-            with clv_c1:
-                st.markdown(build_kpi_card("CLV Algorithm", clv_s["model_type"].split("(")[-1].replace(")", "")), unsafe_allow_html=True)
-            with clv_c2:
-                st.markdown(build_kpi_card("Mean Absolute Error", format_currency(clv_s.get("mae"))), unsafe_allow_html=True)
-            with clv_c3:
-                st.markdown(build_kpi_card("Root Mean Sq Error", format_currency(clv_s.get("rmse"))), unsafe_allow_html=True)
-            with clv_c4:
-                st.markdown(build_kpi_card("R-Squared Score", f"{clv_s.get('r2_score', 0.0):.4f}"), unsafe_allow_html=True)
+    if artifact.get("clv_summary"):
+        st.markdown("---")
+        st.markdown("##### Forward Spend Regressor (CLV)")
+        clv_s = artifact["clv_summary"]
+        clv_algo = str(clv_s.get("model_type", "Regressor")).split("(")[-1].replace(")", "")
+        render_kpi_grid(
+            [
+                {"label": "CLV Algorithm", "value": clv_algo, "subtext": f"{clv_s.get('training_samples', 0):,} train rows"},
+                {"label": "Mean Absolute Error", "value": format_currency(clv_s.get("mae")), "subtext": "Holdout MAE"},
+                {"label": "Root Mean Sq Error", "value": format_currency(clv_s.get("rmse")), "subtext": "Holdout RMSE"},
+                {"label": "R-Squared Score", "value": f"{clv_s.get('r2_score', 0.0):.4f}", "subtext": "Explained variance"},
+            ]
+        )
 
-        # MLflow Leaderboard
-        st.markdown("##### Experiment Run History (MLflow)")
-        runs = get_experiment_runs()
-        if not runs.empty:
-            show_cols = [c for c in [
-                "tags.mlflow.runName", "params.model_key", "params.horizon_days",
-                "metrics.accuracy", "metrics.f1_score", "metrics.roc_auc", "metrics.clv_mae", "start_time"
-            ] if c in runs.columns]
-            st.dataframe(runs[show_cols].head(10), use_container_width=True, hide_index=True)
-        else:
-            st.info("No external MLflow runs registered yet.")
+    st.markdown("---")
+    st.markdown("##### Experiment Run History (MLflow)")
+    runs = get_cached_mlflow_runs()
+    if not runs.empty:
+        col_map = {
+            "tags.mlflow.runName": "Run Name",
+            "params.model_key": "Model",
+            "params.horizon_days": "Horizon (Days)",
+            "metrics.accuracy": "Accuracy",
+            "metrics.f1_score": "F1 Score",
+            "metrics.roc_auc": "ROC-AUC",
+            "metrics.clv_mae": "CLV MAE ($)",
+            "start_time": "Started",
+        }
+        keep_cols = [c for c in col_map if c in runs.columns]
+        display_runs = runs[keep_cols].copy()
+        if "start_time" in display_runs.columns:
+            display_runs = display_runs.sort_values("start_time", ascending=False)
+        display_runs = display_runs.rename(columns=col_map).head(15)
+        st.dataframe(display_runs, use_container_width=True, hide_index=True)
+    else:
+        st.info("No MLflow experiment runs logged yet. Retrain a model from the sidebar to record a run.")
 
-    # ========================================================================
-    # TAB 7: DATA QUALITY
-    # ========================================================================
-    with tab_health:
-        st.subheader("Data Ingestion Audit")
-        st.caption("Data validation, sanitization status, and Parquet caching metrics.")
 
-        dh1, dh2, dh3, dh4 = st.columns(4)
-        with dh1:
-            st.markdown(build_kpi_card("Input Records", f"{quality.get('input_rows', 0):,}", "Raw CSV rows read"), unsafe_allow_html=True)
-        with dh2:
-            st.markdown(build_kpi_card("Valid Transactions", f"{quality.get('valid_rows', 0):,}", "Passed schema checks"), unsafe_allow_html=True)
-        with dh3:
-            st.markdown(build_kpi_card("Sanitized / Dropped", f"{quality.get('dropped_rows', 0):,}", "Excluded records"), unsafe_allow_html=True)
-        with dh4:
-            st.markdown(build_kpi_card("Date Range Span", f"{quality.get('date_start', '')} to {quality.get('date_end', '')}", "Chronological span"), unsafe_allow_html=True)
+# ============================================================================
+# PAGE 7: DATA QUALITY
+# ============================================================================
+def page_data_quality() -> None:
+    """Render real dataset ingestion audit and Parquet storage inspection."""
+    artifact, _ = get_active_artifact()
+    transactions = artifact["transactions"]
+    quality = artifact.get("quality", {})
+    render_hero_banner(artifact)
 
-        st.markdown("<br>", unsafe_allow_html=True)
+    st.subheader("Data Ingestion Audit")
+    st.caption("Schema validation summary, date coverage, and processed Parquet cache status.")
 
-        parquet_cache_file = PROJECT_DIR / "data" / "processed" / "transactions.parquet"
-        cache_exists = parquet_cache_file.exists()
-        cache_size_mb = (parquet_cache_file.stat().st_size / (1024 * 1024)) if cache_exists else 0.0
+    with st.spinner("Auditing dataset quality and storage status..."):
+        date_start = str(quality.get("date_start", "N/A"))
+        date_end = str(quality.get("date_end", "N/A"))
+        date_span = f"{date_start} – {date_end}"
+
+        render_kpi_grid(
+            [
+                {
+                    "label": "Source Input Records",
+                    "value": f"{int(quality.get('input_rows', len(transactions))):,}",
+                    "subtext": "Raw CSV rows read",
+                },
+                {
+                    "label": "Valid Source Records",
+                    "value": f"{int(quality.get('valid_rows', len(transactions))):,}",
+                    "subtext": f"Active sample: {len(transactions):,} rows",
+                },
+                {
+                    "label": "Sanitized / Dropped",
+                    "value": f"{int(quality.get('dropped_rows', 0)):,}",
+                    "subtext": "Excluded invalid records",
+                },
+                {
+                    "label": "Date Range Span",
+                    "value": date_span,
+                    "subtext": "Chronological span",
+                    "wrap_value": True,
+                    "muted_subtext": True,
+                },
+            ]
+        )
+
+        parquet_files = (
+            sorted(PROCESSED_DIR.glob("*.parquet"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if PROCESSED_DIR.exists()
+            else []
+        )
+        cache_exists = len(parquet_files) > 0
+        latest_cache = parquet_files[0] if cache_exists else None
+        cache_size_mb = (latest_cache.stat().st_size / (1024 * 1024)) if latest_cache else 0.0
+        cache_label = html.escape(latest_cache.name) if latest_cache else "None"
+
+        raw_csv_size_mb = (DEFAULT_DATASET.stat().st_size / (1024 * 1024)) if DEFAULT_DATASET.exists() else None
+        raw_csv_text = f"{raw_csv_size_mb:.1f} MB ({html.escape(DEFAULT_DATASET.name)})" if raw_csv_size_mb is not None else "Not present locally"
 
         st.markdown(
             f"""
             <div class="ui-card">
-                <h4 style="margin-top:0;">Data Processing & Storage Acceleration</h4>
-                <p style="font-size:0.85rem; color:#8892b0;">
-                    Automated Apache Parquet binary caching for rapid data retrieval across 1,000,000 transaction records.
+                <h4 style="margin-top:0; margin-bottom:0.4rem;">Storage & Parquet Cache Status</h4>
+                <p style="font-size:0.85rem; color:#8892b0; margin-bottom:0.85rem;">
+                    Processed transaction datasets are cached in Apache Parquet format under <code>data/processed/</code>.
                 </p>
-                <div style="display:flex; gap:20px; font-size:0.85rem; flex-wrap:wrap; margin-top:8px;">
-                    <div><b>Status:</b> {'Active' if cache_exists else 'Not Cached'}</div>
-                    <div><b>Storage Footprint:</b> {cache_size_mb:.1f} MB</div>
-                    <div><b>Retrieval Latency:</b> ~7.4s vs 35.8s on raw CSV</div>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; font-size:0.85rem;">
+                    <div><b>Cache Status:</b> {'Active' if cache_exists else 'Not Cached'}</div>
+                    <div><b>Cached Artifact:</b> {cache_label}</div>
+                    <div><b>Parquet Footprint:</b> {cache_size_mb:.1f} MB</div>
+                    <div><b>Raw CSV Source:</b> {raw_csv_text}</div>
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+
+# ============================================================================
+# APPLICATION ROUTER ENTRYPOINT
+# ============================================================================
+def main() -> None:
+    """Configure page layout, validate routes, and dispatch active page."""
+    st.set_page_config(
+        page_title="Customer Intelligence Platform",
+        page_icon=":material/analytics:",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    inject_custom_css()
+
+    invalid_route, redirect_path = detect_invalid_route()
+    if invalid_route is not None:
+        render_404_page(invalid_route)
+        return
+
+    render_sidebar()
+
+    page_callables = {
+        "": page_dashboard,
+        "customer-profile": page_customer_profile,
+        "batch-scoring": page_batch_scoring,
+        "segmentation": page_segmentation,
+        "market-basket": page_market_basket,
+        "model-governance": page_model_governance,
+        "data-quality": page_data_quality,
+    }
+
+    pages = [
+        st.Page(
+            page_callables[r["path"]],
+            title=r["title"],
+            icon=r["icon"],
+            url_path=r["path"] if r["path"] else None,
+            default=(r["path"] == ""),
+        )
+        for r in ROUTES
+    ]
+    pages_by_path = {r["path"]: p for r, p in zip(ROUTES, pages, strict=True)}
+
+    pg = st.navigation(pages, position="top")
+
+    if redirect_path is not None and redirect_path in pages_by_path:
+        st.query_params.clear()
+        st.switch_page(pages_by_path[redirect_path])
+
+    try:
+        pg.run()
+    except Exception as error:
+        st.error(f"An unexpected error occurred while rendering this page: {error}")
 
 
 if __name__ == "__main__":

@@ -442,6 +442,16 @@ def inject_custom_css() -> None:
             transform: translateY(-1px);
         }
 
+        .chart-title {
+            font-size: 0.98rem;
+            font-weight: 600;
+            margin: 0.25rem 0 0.2rem 0;
+            line-height: 1.3;
+        }
+        [data-testid="stDataFrame"] {
+            margin-top: 0.75rem !important;
+        }
+
         /* Responsive column stacking on tablet & mobile (Streamlit 1.40+ stColumn testid) */
         @media (max-width: 900px) {
             [data-testid="stHorizontalBlock"] {
@@ -457,6 +467,40 @@ def inject_custom_css() -> None:
             }
             .error-404-card {
                 padding: 1.35rem 1rem;
+            }
+        }
+
+        @media (max-width: 640px) {
+            .kpi-grid,
+            .kpi-grid-compact {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 0.65rem;
+                margin-bottom: 0.85rem;
+            }
+            .kpi-grid > .kpi-container:last-child:nth-child(odd),
+            .kpi-grid-compact > .kpi-container:last-child:nth-child(odd),
+            .kpi-card-wide {
+                grid-column: 1 / -1;
+            }
+            .kpi-container {
+                padding: 0.75rem 0.85rem;
+            }
+            .kpi-value {
+                font-size: clamp(1rem, 4.1vw, 1.25rem);
+            }
+            .kpi-value-wrap {
+                font-size: clamp(0.95rem, 3.6vw, 1.12rem);
+            }
+            .hero-banner {
+                padding: 0.9rem 1rem !important;
+                margin-bottom: 0.9rem;
+            }
+            .hero-subtitle {
+                font-size: 0.82rem;
+                margin-bottom: 0.6rem;
+            }
+            [data-testid="stDataFrame"] [data-testid="stElementToolbar"] {
+                display: none !important;
             }
         }
         </style>
@@ -482,15 +526,17 @@ def build_kpi_card(
     *,
     wrap_value: bool = False,
     muted_subtext: bool = False,
+    wide: bool = False,
 ) -> str:
     """Return HTML for one escaped KPI metric card."""
     value_cls = "kpi-value-wrap" if wrap_value else "kpi-value"
     sub_cls = "kpi-subtext-muted" if muted_subtext else "kpi-subtext"
+    wide_cls = " kpi-card-wide" if wide else ""
     sub_html = f"<div class='{sub_cls}'>{html.escape(subtext)}</div>" if subtext else ""
     safe_label = html.escape(label)
     safe_value = html.escape(value)
     return (
-        f'<div class="kpi-container">'
+        f'<div class="kpi-container{wide_cls}">'
         f'<div><div class="kpi-label">{safe_label}</div>'
         f'<div class="{value_cls}" title="{safe_value}">{safe_value}</div></div>'
         f"{sub_html}</div>"
@@ -511,36 +557,58 @@ def render_kpi_grid(
             card.get("subtext", ""),
             wrap_value=card.get("wrap_value", False),
             muted_subtext=card.get("muted_subtext", False),
+            wide=card.get("wide", False),
         )
         for card in cards
     )
     st.markdown(f'<div class="{grid_cls}">{inner}</div>', unsafe_allow_html=True)
 
 
-def apply_clean_chart_layout(
+PLOTLY_CHART_CONFIG: dict[str, Any] = {"displayModeBar": False, "responsive": True}
+
+
+def render_plotly_chart(
     fig: go.Figure,
+    title: str,
     *,
     x_prefix: str = "",
     y_prefix: str = "",
     show_legend: bool = True,
-) -> go.Figure:
-    """Apply consistent transparent styling and readable margins to Plotly figures."""
+    horizontal_legend: bool = False,
+    legend_y: float = -0.18,
+    bottom_margin: int | None = None,
+    height: int = 380,
+    nticks_x: int = 5,
+) -> None:
+    """Render a Plotly chart with external title, bottom legend option, and modebar disabled."""
+    st.markdown(f'<div class="chart-title">{html.escape(title)}</div>', unsafe_allow_html=True)
+    resolved_bottom = bottom_margin if bottom_margin is not None else (76 if horizontal_legend else 24)
     layout_kwargs: dict[str, Any] = {
-        "margin": {"l": 20, "r": 20, "t": 48, "b": 24},
+        "title": None,
+        "height": height,
+        "margin": {"l": 12, "r": 12, "t": 12, "b": resolved_bottom},
         "paper_bgcolor": "rgba(0,0,0,0)",
         "plot_bgcolor": "rgba(0,0,0,0)",
         "showlegend": show_legend,
         "coloraxis_showscale": False,
-        "title_font_size": 15,
     }
     if x_prefix:
         layout_kwargs["xaxis_tickprefix"] = x_prefix
     if y_prefix:
         layout_kwargs["yaxis_tickprefix"] = y_prefix
+    if horizontal_legend:
+        layout_kwargs["legend"] = {
+            "orientation": "h",
+            "yanchor": "top",
+            "y": legend_y,
+            "xanchor": "center",
+            "x": 0.5,
+            "title_text": "",
+        }
     fig.update_layout(**layout_kwargs)
-    fig.update_xaxes(tickangle=0, automargin=True)
+    fig.update_xaxes(tickangle=0, automargin=True, nticks=nticks_x)
     fig.update_yaxes(automargin=True)
-    return fig
+    st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CHART_CONFIG)
 
 
 # ============================================================================
@@ -1118,14 +1186,19 @@ def page_dashboard() -> None:
                 x="Transaction_Month",
                 y="Revenue",
                 markers=True,
-                title="Monthly Revenue Trajectory",
                 labels={"Transaction_Month": "Month", "Revenue": "Gross Revenue ($)"},
                 color_discrete_sequence=["#6366f1"],
             )
             fig_rev.update_traces(line_shape="spline", fillcolor="rgba(99, 102, 241, 0.16)")
-            apply_clean_chart_layout(fig_rev, y_prefix="$", show_legend=False)
             fig_rev.update_layout(hovermode="x unified")
-            st.plotly_chart(fig_rev, use_container_width=True)
+            render_plotly_chart(
+                fig_rev,
+                "Monthly Revenue Trajectory",
+                y_prefix="$",
+                show_legend=False,
+                height=360,
+                nticks_x=5,
+            )
 
     with row1_right:
         city_df = dash_data["city"].sort_values("Revenue", ascending=True).tail(8)
@@ -1137,12 +1210,18 @@ def page_dashboard() -> None:
                 x="Revenue",
                 y="City",
                 orientation="h",
-                title="Top Metro Regions by Revenue",
+                labels={"City": "", "Revenue": "Revenue ($)"},
                 color="Revenue",
                 color_continuous_scale=["#818cf8", "#6366f1", "#4f46e5", "#3730a3"],
             )
-            apply_clean_chart_layout(fig_city, x_prefix="$", show_legend=False)
-            st.plotly_chart(fig_city, use_container_width=True)
+            render_plotly_chart(
+                fig_city,
+                "Top Metro Regions by Revenue",
+                x_prefix="$",
+                show_legend=False,
+                height=360,
+                nticks_x=4,
+            )
 
     row2_left, row2_right = st.columns([1.15, 1.0])
     with row2_left:
@@ -1155,13 +1234,17 @@ def page_dashboard() -> None:
                 x="Times purchased",
                 y="Product",
                 orientation="h",
-                title="Top 10 Purchased Products",
+                labels={"Product": "", "Times purchased": "Times Purchased"},
                 color="Times purchased",
                 color_continuous_scale=["#38bdf8", "#6366f1", "#4338ca"],
             )
-            apply_clean_chart_layout(fig_prod, show_legend=False)
-            fig_prod.update_layout(height=420)
-            st.plotly_chart(fig_prod, use_container_width=True)
+            render_plotly_chart(
+                fig_prod,
+                "Top 10 Purchased Products",
+                show_legend=False,
+                height=400,
+                nticks_x=4,
+            )
 
     with row2_right:
         if "Payment_Method" in transactions.columns:
@@ -1172,27 +1255,22 @@ def page_dashboard() -> None:
                 names="Payment Method",
                 values="Orders",
                 hole=0.55,
-                title="Payment Method Breakdown",
                 color_discrete_sequence=px.colors.qualitative.Safe,
             )
             fig_pm.update_traces(
                 textposition="inside",
                 textinfo="percent",
-                domain={"x": [0.06, 0.94], "y": [0.12, 0.96]},
+                domain={"x": [0.06, 0.94], "y": [0.14, 0.98]},
             )
-            apply_clean_chart_layout(fig_pm, show_legend=True)
-            fig_pm.update_layout(
-                height=420,
-                margin={"l": 16, "r": 16, "t": 52, "b": 68},
-                legend={
-                    "orientation": "h",
-                    "yanchor": "top",
-                    "y": -0.06,
-                    "xanchor": "center",
-                    "x": 0.5,
-                },
+            render_plotly_chart(
+                fig_pm,
+                "Payment Method Breakdown",
+                show_legend=True,
+                horizontal_legend=True,
+                legend_y=-0.05,
+                bottom_margin=64,
+                height=400,
             )
-            st.plotly_chart(fig_pm, use_container_width=True)
         else:
             st.info("Payment method column not present in this dataset.")
 
@@ -1395,8 +1473,8 @@ def page_customer_profile() -> None:
             use_container_width=True,
             hide_index=True,
             column_config={
-                "Recommended product": st.column_config.TextColumn("Recommended Product", width="medium"),
-                "Recommendation score": st.column_config.NumberColumn("Affinity Score", format="%.3f", width="small"),
+                "Recommended product": st.column_config.TextColumn("Product", width="medium"),
+                "Recommendation score": st.column_config.NumberColumn("Score", format="%.3f", width="small"),
                 "Why it is recommended": st.column_config.TextColumn("Rationale", width="large"),
             },
         )
@@ -1471,8 +1549,13 @@ def page_batch_scoring() -> None:
         use_container_width=True,
         hide_index=True,
         column_config={
-            "Projected CLV ($)": st.column_config.NumberColumn("Projected CLV ($)", format="$%.2f"),
-            "Historical Spend ($)": st.column_config.NumberColumn("Historical Spend ($)", format="$%.2f"),
+            "Customer Name": st.column_config.TextColumn("Customer"),
+            "Repeat Likelihood": st.column_config.TextColumn("Prob."),
+            "Opportunity Band": st.column_config.TextColumn("Band"),
+            "Projected CLV ($)": st.column_config.NumberColumn("CLV ($)", format="$%.2f"),
+            "Top Recommendation": st.column_config.TextColumn("Top Pick"),
+            "Historical Orders": st.column_config.NumberColumn("Orders", format="%d"),
+            "Historical Spend ($)": st.column_config.NumberColumn("Spend ($)", format="$%.2f"),
         },
     )
 
@@ -1561,11 +1644,18 @@ def page_segmentation() -> None:
                 color="Segment",
                 hover_name="Customer_Name",
                 hover_data={"Recency": True, "Frequency": True, "Monetary": ":$.2f", "PCA1": False, "PCA2": False},
-                title="2D Latent Cluster Space (PCA Projection)",
                 color_discrete_sequence=px.colors.qualitative.Safe,
             )
-            apply_clean_chart_layout(fig_pca, show_legend=True)
-            st.plotly_chart(fig_pca, use_container_width=True)
+            render_plotly_chart(
+                fig_pca,
+                "2D Latent Cluster Space (PCA Projection)",
+                show_legend=True,
+                horizontal_legend=True,
+                legend_y=-0.20,
+                bottom_margin=82,
+                height=400,
+                nticks_x=5,
+            )
 
         with sc_right:
             fig_rfm = px.scatter(
@@ -1575,12 +1665,21 @@ def page_segmentation() -> None:
                 size="Frequency",
                 color="Segment",
                 hover_name="Customer_Name",
-                title="Recency vs. Total Spend (Size = Frequency)",
                 labels={"Recency": "Days Since Last Purchase", "Monetary": "Total Spend ($)"},
                 color_discrete_sequence=px.colors.qualitative.Safe,
             )
-            apply_clean_chart_layout(fig_rfm, y_prefix="$", show_legend=True)
-            st.plotly_chart(fig_rfm, use_container_width=True)
+            fig_rfm.update_xaxes(rangemode="tozero")
+            render_plotly_chart(
+                fig_rfm,
+                "Recency vs. Total Spend (Size = Frequency)",
+                y_prefix="$",
+                show_legend=True,
+                horizontal_legend=True,
+                legend_y=-0.20,
+                bottom_margin=82,
+                height=400,
+                nticks_x=5,
+            )
 
         st.markdown("##### Segment Mean Metrics")
         st.dataframe(
@@ -1589,10 +1688,10 @@ def page_segmentation() -> None:
             hide_index=True,
             column_config={
                 "Customer_Count": st.column_config.NumberColumn("Customers", format="%d"),
-                "Avg_Recency_Days": st.column_config.NumberColumn("Avg Recency (Days)", format="%.1f"),
-                "Avg_Frequency": st.column_config.NumberColumn("Avg Orders", format="%.2f"),
-                "Avg_Total_Spend": st.column_config.NumberColumn("Avg Spend ($)", format="$%.2f"),
-                "Avg_Order_Value": st.column_config.NumberColumn("Avg Order Value ($)", format="$%.2f"),
+                "Avg_Recency_Days": st.column_config.NumberColumn("Recency (d)", format="%.1f"),
+                "Avg_Frequency": st.column_config.NumberColumn("Orders", format="%.2f"),
+                "Avg_Total_Spend": st.column_config.NumberColumn("Avg Spend", format="$%.2f"),
+                "Avg_Order_Value": st.column_config.NumberColumn("AOV", format="$%.2f"),
             },
         )
 
@@ -1701,7 +1800,17 @@ def page_market_basket() -> None:
                 cross_sells = get_basket_cross_sell(rules_df, cart_selection, top_n=5)
             if not cross_sells.empty:
                 st.success(f"Found {len(cross_sells)} complementary product(s) from mined baskets:")
-                st.dataframe(cross_sells, use_container_width=True, hide_index=True)
+                st.dataframe(
+                    cross_sells,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "Cross-Sell Product": st.column_config.TextColumn("Product"),
+                        "Lift Multiplier": st.column_config.NumberColumn("Lift", format="%.2fx"),
+                        "Confidence": st.column_config.NumberColumn("Conf.", format="%.3f"),
+                        "Why Recommended": st.column_config.TextColumn("Why Recommended", width="large"),
+                    },
+                )
             else:
                 st.info("No affinity rules matched this exact cart combination. Try adding or swapping items.")
         else:
@@ -1718,7 +1827,16 @@ def page_market_basket() -> None:
             step=0.01,
         )
         filtered_rules = rules_df[rules_df["Lift"] >= filter_lift]
-        st.dataframe(filtered_rules, use_container_width=True, hide_index=True)
+        st.dataframe(
+            filtered_rules,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Support": st.column_config.NumberColumn("Supp.", format="%.4f"),
+                "Confidence": st.column_config.NumberColumn("Conf.", format="%.3f"),
+                "Lift": st.column_config.NumberColumn("Lift", format="%.2fx"),
+            },
+        )
     else:
         st.info(
             "No association rules met the selected support, confidence, and lift thresholds. "
@@ -1795,27 +1913,34 @@ def page_model_governance() -> None:
         summary_path = shap_data.get("summary_plot_path")
         bar_exists = bool(bar_path and Path(bar_path).exists())
         summary_exists = bool(summary_path and Path(summary_path).exists())
+        imp_df_raw = shap_data.get("importance_df")
+        has_imp_df = isinstance(imp_df_raw, pd.DataFrame) and not imp_df_raw.empty
 
-        if bar_exists or summary_exists:
-            sh_left, sh_right = st.columns(2)
-            with sh_left:
-                if bar_exists:
-                    st.image(str(bar_path), caption="Global Feature Importance (Mean |SHAP|)", use_container_width=True)
-            with sh_right:
-                if summary_exists:
-                    st.image(str(summary_path), caption="SHAP Beeswarm Distribution Plot", use_container_width=True)
-        elif "importance_df" in shap_data and not shap_data["importance_df"].empty:
-            imp_df = shap_data["importance_df"].head(15).sort_values("Mean_Abs_SHAP", ascending=True)
-            fig_imp = px.bar(
-                imp_df,
-                x="Mean_Abs_SHAP",
-                y="Feature",
-                orientation="h",
-                title="Top 15 Features by Mean |SHAP|",
-                color_discrete_sequence=["#6366f1"],
-            )
-            apply_clean_chart_layout(fig_imp, show_legend=False)
-            st.plotly_chart(fig_imp, use_container_width=True)
+        sh_left, sh_right = st.columns(2)
+        with sh_left:
+            if has_imp_df:
+                imp_df = imp_df_raw.head(12).sort_values("Mean_Abs_SHAP", ascending=True)
+                fig_imp = px.bar(
+                    imp_df,
+                    x="Mean_Abs_SHAP",
+                    y="Feature",
+                    orientation="h",
+                    labels={"Feature": "", "Mean_Abs_SHAP": "Mean |SHAP|"},
+                    color="Mean_Abs_SHAP",
+                    color_continuous_scale=["#38bdf8", "#6366f1", "#4338ca"],
+                )
+                render_plotly_chart(
+                    fig_imp,
+                    "Global Feature Importance (Mean |SHAP|)",
+                    show_legend=False,
+                    height=380,
+                    nticks_x=4,
+                )
+            elif bar_exists:
+                st.image(str(bar_path), caption="Global Feature Importance (Mean |SHAP|)", use_container_width=True)
+        with sh_right:
+            if summary_exists:
+                st.image(str(summary_path), caption="SHAP Beeswarm Distribution Plot", use_container_width=True)
     else:
         st.info("No global SHAP data is present in the active artifact.")
 
@@ -1943,7 +2068,7 @@ def main() -> None:
         page_title="Customer Intelligence Platform",
         page_icon=":material/analytics:",
         layout="wide",
-        initial_sidebar_state="expanded",
+        initial_sidebar_state="auto",
     )
     inject_custom_css()
 

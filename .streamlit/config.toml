@@ -8,3 +8,15 @@ gatherUsageStats = false
 [server]
 headless = true
 maxUploadSize = 10
+
+[theme]
+base = "light"
+primaryColor = "#4f46e5"
+backgroundColor = "#f8fafc"
+secondaryBackgroundColor = "#f1f5f9"
+textColor = "#0f172a"
+borderColor = "#e2e8f0"
+dataframeBorderColor = "#e2e8f0"
+dataframeHeaderBackgroundColor = "#f1f5f9"
+dataframeHeaderTextColor = "#0f172a"
+showSidebarBorder = true

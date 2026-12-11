@@ -120,26 +120,26 @@ ROUTE_BY_PATH: dict[str, dict[str, str]] = {r["path"]: r for r in ROUTES}
 SEGMENT_STRATEGY_MAP: list[tuple[str, str, str, str]] = [
     (
         "champions",
-        "#10b981",
-        "rgba(16, 185, 129, 0.08)",
+        "#047857",
+        "#ecfdf5",
         "VIP reward programs, early product access, and high-margin upsells.",
     ),
     (
         "at risk",
-        "#ef4444",
-        "rgba(239, 68, 68, 0.08)",
+        "#dc2626",
+        "#fef2f2",
         "Targeted win-back incentives, churn prevention outreach, and feedback surveys.",
     ),
     (
         "new",
-        "#f59e0b",
-        "rgba(245, 158, 11, 0.08)",
+        "#b45309",
+        "#fffbeb",
         "Onboarding welcome bundles, second-order nudges, and category discovery.",
     ),
     (
         "regular",
-        "#6366f1",
-        "rgba(99, 102, 241, 0.08)",
+        "#4338ca",
+        "#eef2ff",
         "Loyalty tier progression, cross-category bundles, and cadence reminders.",
     ),
 ]
@@ -149,14 +149,19 @@ SEGMENT_STRATEGY_MAP: list[tuple[str, str, str, str]] = [
 # STYLING & UI HELPERS
 # ============================================================================
 def inject_custom_css() -> None:
-    """Inject responsive, theme-aware CSS while keeping native loading status visible."""
+    """Inject responsive light-mode CSS while keeping native loading status visible."""
     st.markdown(
         """
         <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
+        :root, html, body {
+            color-scheme: light !important;
+        }
+
         html, body, [class*="css"] {
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            color: #0f172a;
         }
 
         /* Hide unnecessary Streamlit deploy/menu/footer chrome; preserve status widget & nav */
@@ -170,8 +175,9 @@ def inject_custom_css() -> None:
         }
 
         header[data-testid="stHeader"] {
+            background: rgba(248, 250, 252, 0.92) !important;
             backdrop-filter: blur(8px);
-            border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+            border-bottom: 1px solid #e2e8f0;
         }
 
         /* Main content container */
@@ -183,14 +189,14 @@ def inject_custom_css() -> None:
             max-width: 1400px;
         }
 
-        /* Theme-aware cards */
+        /* Clean light-mode cards */
         .ui-card {
-            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
-            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
             border-radius: 12px;
             padding: 1.2rem 1.4rem;
             margin-bottom: 1.15rem;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+            box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
         }
 
         /* Responsive equal-height KPI & Card Grids */
@@ -217,8 +223,8 @@ def inject_custom_css() -> None:
         }
 
         .kpi-container {
-            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
-            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
             border-radius: 10px;
             padding: 1rem 1.15rem;
             height: 100%;
@@ -226,19 +232,21 @@ def inject_custom_css() -> None:
             flex-direction: column;
             justify-content: space-between;
             min-width: 0;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
         }
         .kpi-label {
             font-size: 0.72rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.05em;
-            color: #8892b0;
+            color: #475569;
             margin-bottom: 0.3rem;
         }
         .kpi-value {
             font-size: clamp(1.2rem, 1.7vw, 1.55rem);
             font-weight: 700;
             line-height: 1.25;
+            color: #0f172a;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -247,18 +255,19 @@ def inject_custom_css() -> None:
             font-size: clamp(1.02rem, 1.35vw, 1.25rem);
             font-weight: 700;
             line-height: 1.3;
+            color: #0f172a;
             word-break: break-word;
         }
         .kpi-subtext {
             font-size: 0.75rem;
             margin-top: 0.3rem;
-            color: #10b981;
+            color: #047857;
             font-weight: 500;
         }
         .kpi-subtext-muted {
             font-size: 0.75rem;
             margin-top: 0.3rem;
-            color: #8892b0;
+            color: #64748b;
             font-weight: 500;
         }
 
@@ -269,7 +278,7 @@ def inject_custom_css() -> None:
             border-radius: 12px;
             padding: 1.35rem 1.65rem;
             margin-bottom: 1.25rem;
-            border: 1px solid rgba(255, 255, 255, 0.12);
+            border: 1px solid #334155;
         }
         .hero-title {
             font-size: clamp(1.3rem, 2.2vw, 1.7rem);
@@ -292,16 +301,16 @@ def inject_custom_css() -> None:
             align-items: center;
         }
         .hero-chip {
-            background: rgba(255, 255, 255, 0.08);
-            border: 1px solid rgba(255, 255, 255, 0.16);
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.2);
             border-radius: 6px;
             padding: 3px 10px;
             font-size: 0.75rem;
             font-weight: 500;
-            color: #e2e8f0;
+            color: #f1f5f9;
         }
 
-        /* Theme-safe translucent badges */
+        /* Light-mode pill badges */
         .badge {
             display: inline-flex;
             align-items: center;
@@ -313,29 +322,29 @@ def inject_custom_css() -> None:
             white-space: nowrap;
         }
         .badge-high {
-            background: rgba(16, 185, 129, 0.14);
-            color: #10b981;
-            border: 1px solid rgba(16, 185, 129, 0.45);
+            background: #ecfdf5;
+            color: #047857;
+            border: 1px solid #a7f3d0;
         }
         .badge-medium {
-            background: rgba(245, 158, 11, 0.14);
-            color: #d97706;
-            border: 1px solid rgba(245, 158, 11, 0.45);
+            background: #fffbeb;
+            color: #b45309;
+            border: 1px solid #fde68a;
         }
         .badge-low {
-            background: rgba(148, 163, 184, 0.15);
-            color: #64748b;
-            border: 1px solid rgba(148, 163, 184, 0.4);
+            background: #f1f5f9;
+            color: #475569;
+            border: 1px solid #cbd5e1;
         }
         .badge-segment {
-            background: rgba(99, 102, 241, 0.15);
-            color: #6366f1;
-            border: 1px solid rgba(99, 102, 241, 0.45);
+            background: #eef2ff;
+            color: #4338ca;
+            border: 1px solid #c7d2fe;
         }
 
         /* Progress meter */
         .meter-wrapper {
-            background: rgba(148, 163, 184, 0.2);
+            background: #e2e8f0;
             border-radius: 999px;
             height: 10px;
             width: 100%;
@@ -352,7 +361,7 @@ def inject_custom_css() -> None:
         .persona-card {
             border-radius: 10px;
             padding: 1rem 1.1rem;
-            border: 1px solid rgba(148, 163, 184, 0.28);
+            border: 1px solid #e2e8f0;
             height: 100%;
             display: flex;
             flex-direction: column;
@@ -360,26 +369,27 @@ def inject_custom_css() -> None:
             gap: 0.6rem;
         }
         .driver-card {
-            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
-            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
             border-radius: 10px;
             padding: 0.9rem 1rem;
             height: 100%;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
         }
 
         /* Custom 404 Page */
         .error-404-card {
             max-width: 780px;
             margin: 1.5rem auto;
-            background: var(--secondary-background-color, rgba(128, 128, 150, 0.08));
-            border: 1px solid rgba(148, 163, 184, 0.28);
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
             border-radius: 16px;
             padding: 2rem;
             text-align: center;
-            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+            box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
         }
         .error-404-code {
             display: inline-block;
@@ -389,9 +399,9 @@ def inject_custom_css() -> None:
             text-transform: uppercase;
             padding: 4px 12px;
             border-radius: 999px;
-            background: rgba(239, 68, 68, 0.14);
-            color: #ef4444;
-            border: 1px solid rgba(239, 68, 68, 0.4);
+            background: #fef2f2;
+            color: #dc2626;
+            border: 1px solid #fecaca;
             margin-bottom: 0.75rem;
         }
         .error-404-path {
@@ -400,8 +410,9 @@ def inject_custom_css() -> None:
             font-size: 0.85rem;
             padding: 4px 10px;
             border-radius: 6px;
-            background: rgba(148, 163, 184, 0.14);
-            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: #f1f5f9;
+            color: #0f172a;
+            border: 1px solid #cbd5e1;
             margin: 0.5rem 0 1rem 0;
             word-break: break-all;
         }
@@ -431,20 +442,22 @@ def inject_custom_css() -> None:
             display: block;
             padding: 0.85rem 1rem;
             border-radius: 10px;
-            border: 1px solid rgba(148, 163, 184, 0.25);
-            background: rgba(128, 128, 150, 0.05);
+            border: 1px solid #e2e8f0;
+            background: #f8fafc;
             text-decoration: none !important;
-            color: inherit !important;
-            transition: border-color 0.15s ease, transform 0.15s ease;
+            color: #0f172a !important;
+            transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
         }
         .route-card-link:hover {
-            border-color: #6366f1;
+            border-color: #4f46e5;
+            background: #ffffff;
             transform: translateY(-1px);
         }
 
         .chart-title {
             font-size: 0.98rem;
             font-weight: 600;
+            color: #0f172a;
             margin: 0.25rem 0 0.2rem 0;
             line-height: 1.3;
         }
@@ -589,6 +602,7 @@ def render_plotly_chart(
         "margin": {"l": 12, "r": 12, "t": 12, "b": resolved_bottom},
         "paper_bgcolor": "rgba(0,0,0,0)",
         "plot_bgcolor": "rgba(0,0,0,0)",
+        "font": {"color": "#0f172a"},
         "showlegend": show_legend,
         "coloraxis_showscale": False,
     }
@@ -604,10 +618,11 @@ def render_plotly_chart(
             "xanchor": "center",
             "x": 0.5,
             "title_text": "",
+            "font": {"color": "#0f172a"},
         }
     fig.update_layout(**layout_kwargs)
-    fig.update_xaxes(tickangle=0, automargin=True, nticks=nticks_x)
-    fig.update_yaxes(automargin=True)
+    fig.update_xaxes(tickangle=0, automargin=True, nticks=nticks_x, gridcolor="#e2e8f0", zerolinecolor="#cbd5e1")
+    fig.update_yaxes(automargin=True, gridcolor="#e2e8f0", zerolinecolor="#cbd5e1")
     st.plotly_chart(fig, use_container_width=True, config=PLOTLY_CHART_CONFIG)
 
 
@@ -928,7 +943,7 @@ def render_404_page(invalid_route: str) -> None:
     route_cards_html = "".join(
         f'<a href="/{html.escape(r["path"])}" target="_self" class="route-card-link">'
         f'<div style="font-weight:600; font-size:0.92rem; margin-bottom:4px;">{html.escape(r["title"])}</div>'
-        f'<div style="font-size:0.78rem; color:#8892b0; line-height:1.4;">{html.escape(r["desc"])}</div>'
+        f'<div style="font-size:0.78rem; color:#475569; line-height:1.4;">{html.escape(r["desc"])}</div>'
         f"</a>"
         for r in ROUTES
     )
@@ -940,7 +955,7 @@ def render_404_page(invalid_route: str) -> None:
             <h1 style="margin:0.25rem 0 0.5rem 0; font-size:1.85rem; font-weight:700;">
                 We couldn&apos;t find that page
             </h1>
-            <p style="color:#8892b0; font-size:0.95rem; max-width:540px; margin:0 auto 0.75rem auto; line-height:1.55;">
+            <p style="color:#475569; font-size:0.95rem; max-width:540px; margin:0 auto 0.75rem auto; line-height:1.55;">
                 The requested route does not match any active view in the Customer Intelligence Platform.
                 Check the URL or jump directly to one of the available platform views below.
             </p>
@@ -1394,7 +1409,7 @@ def page_customer_profile() -> None:
                     </div>
                     <div>
                         <h3 style="margin:0; font-size:1.25rem; font-weight:700;">{safe_name}</h3>
-                        <div style="font-size:0.8rem; color:#8892b0;">{safe_context}</div>
+                        <div style="font-size:0.8rem; color:#475569;">{safe_context}</div>
                     </div>
                 </div>
                 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -1445,16 +1460,16 @@ def page_customer_profile() -> None:
                 or "increase" in impact_desc.lower()
                 or magnitude_val.startswith("+")
             )
-            badge_style = "color:#10b981;" if is_positive else "color:#ef4444;"
+            badge_style = "color:#047857;" if is_positive else "color:#dc2626;"
             direction_tag = "+ Pushes Higher" if is_positive else "- Pushes Lower"
             mag_html = (
-                f"<div style='font-size:0.78rem; color:#8892b0;'>Impact: <b>{html.escape(magnitude_val)}</b></div>"
+                f"<div style='font-size:0.78rem; color:#475569;'>Impact: <b>{html.escape(magnitude_val)}</b></div>"
                 if magnitude_val
                 else ""
             )
             driver_cards_html.append(
                 f'<div class="driver-card">'
-                f'<div><div style="font-size:0.72rem; text-transform:uppercase; color:#8892b0; font-weight:600;">Driver #{i + 1}</div>'
+                f'<div><div style="font-size:0.72rem; text-transform:uppercase; color:#64748b; font-weight:600;">Driver #{i + 1}</div>'
                 f'<div style="font-weight:600; font-size:0.9rem; margin:4px 0;">{factor_name}</div></div>'
                 f'<div>{mag_html}<div style="font-size:0.78rem; font-weight:600; margin-top:4px; {badge_style}">{direction_tag}</div></div>'
                 f"</div>"
@@ -1622,7 +1637,7 @@ def page_segmentation() -> None:
                 f'<div class="persona-card" style="background:{bg}; border-color:{accent};">'
                 f'<div>'
                 f'<div style="font-size:1.05rem; font-weight:700; color:{accent};">{html.escape(seg_name)}</div>'
-                f'<div style="font-size:0.78rem; color:#8892b0; margin:4px 0;">'
+                f'<div style="font-size:0.78rem; color:#475569; margin:4px 0;">'
                 f'{cust_cnt:,} customers · Avg Spend {format_currency(avg_spend)} · '
                 f'{avg_freq:.2f} orders · {avg_rec:.0f}d recency</div>'
                 f"</div>"
@@ -2044,7 +2059,7 @@ def page_data_quality() -> None:
             f"""
             <div class="ui-card">
                 <h4 style="margin-top:0; margin-bottom:0.4rem;">Storage & Parquet Cache Status</h4>
-                <p style="font-size:0.85rem; color:#8892b0; margin-bottom:0.85rem;">
+                <p style="font-size:0.85rem; color:#475569; margin-bottom:0.85rem;">
                     Processed transaction datasets are cached in Apache Parquet format under <code>data/processed/</code>.
                 </p>
                 <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; font-size:0.85rem;">

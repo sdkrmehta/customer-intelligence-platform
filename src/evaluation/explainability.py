@@ -7,15 +7,29 @@ and linear classifiers.
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend for headless environments
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import shap
+
+
+def _load_shap():
+    """Import shap lazily so app startup stays under low-memory container limits."""
+    import shap
+
+    return shap
+
+
+def _load_pyplot():
+    """Import headless matplotlib.pyplot lazily when generating SHAP plots."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
 
 
 def _get_feature_names_from_preprocessor(preprocessor, original_feature_names: list[str]) -> list[str]:
@@ -84,6 +98,8 @@ def compute_shap_summary(
     ]
 
     classifier_type = type(classifier).__name__
+    shap = _load_shap()
+    plt = _load_pyplot()
 
     try:
         if classifier_type in ("XGBClassifier", "LGBMClassifier", "RandomForestClassifier"):
@@ -153,7 +169,8 @@ def compute_shap_summary(
 
     except Exception as err:
         # Fallback if SHAP computation encounters any format mismatch
-        plt.close("all")
+        with contextlib.suppress(Exception):
+            _load_pyplot().close("all")
         return {
             "error": str(err),
             "importance_df": pd.DataFrame(columns=["Feature", "Mean_Abs_SHAP"]),
@@ -193,6 +210,7 @@ def explain_local_customer(
     ]
 
     classifier_type = type(classifier).__name__
+    shap = _load_shap()
 
     try:
         if classifier_type in ("XGBClassifier", "LGBMClassifier", "RandomForestClassifier"):

@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: customer-intelligence-platform
+    runtime: python
+    plan: free
+    buildCommand: pip install . && python train_model.py --data data/sample/retail_transactions_sample.csv --output models/purchase_predictor.joblib --model xgboost --horizon 365 --cv 0
+    startCommand: python -m streamlit run app/streamlit_app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: RENDER
+        value: "true"
+      - key: ML_N_JOBS
+        value: "1"
+      - key: MAX_TRAINING_ROWS
+        value: "15000"
+      - key: MAX_CV_FOLDS
+        value: "3"
+      - key: MLFLOW_DISABLE_AGENT_HINT
+        value: "1"
+      - key: STREAMLIT_SERVER_FILE_WATCHER_TYPE
+        value: none
+      - key: STREAMLIT_SERVER_MAX_UPLOAD_SIZE
+        value: "10"

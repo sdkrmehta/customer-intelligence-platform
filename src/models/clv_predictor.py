@@ -26,6 +26,7 @@ from src.utils.config import (
     NUMERIC_FEATURES,
     RANDOM_STATE,
     TEST_SIZE,
+    get_n_jobs,
 )
 
 
@@ -61,7 +62,7 @@ def _build_regressor(model_name: str) -> Any:
             colsample_bytree=0.8,
             random_state=RANDOM_STATE,
             verbosity=0,
-            n_jobs=-1,
+            n_jobs=get_n_jobs(),
         )
 
     if model_name == "lightgbm":
@@ -74,7 +75,7 @@ def _build_regressor(model_name: str) -> Any:
             num_leaves=31,
             random_state=RANDOM_STATE,
             verbose=-1,
-            n_jobs=-1,
+            n_jobs=get_n_jobs(),
         )
 
     if model_name == "random_forest":
@@ -83,7 +84,7 @@ def _build_regressor(model_name: str) -> Any:
             max_depth=10,
             min_samples_split=10,
             random_state=RANDOM_STATE,
-            n_jobs=-1,
+            n_jobs=get_n_jobs(),
         )
 
     # Linear baseline

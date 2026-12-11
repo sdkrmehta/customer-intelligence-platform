@@ -13,8 +13,12 @@ Enterprise-grade, responsive customer intelligence platform featuring:
 
 from __future__ import annotations
 
+import gc
 import html
+import os
 import random
+import tempfile
+import time
 from collections import Counter, defaultdict
 from io import BytesIO
 from pathlib import Path
@@ -52,9 +56,19 @@ from src.utils.config import (
 )
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_DATASET = PROJECT_DIR / "data" / "raw" / "Retail_Transactions_Dataset.csv"
+RAW_DATASET = PROJECT_DIR / "data" / "raw" / "Retail_Transactions_Dataset.csv"
+SAMPLE_DATASET = PROJECT_DIR / "data" / "sample" / "retail_transactions_sample.csv"
+DEFAULT_DATASET = RAW_DATASET if RAW_DATASET.exists() else SAMPLE_DATASET
 PROCESSED_DIR = PROJECT_DIR / "data" / "processed"
 MODEL_FILE = PROJECT_DIR / "models" / "purchase_predictor.joblib"
+
+IS_HOSTED_ENV = bool(
+    os.environ.get("RENDER")
+    or os.environ.get("CLOUD_FREE_TIER")
+    or os.environ.get("SESSION_SCOPED_MODELS", "").lower() in {"1", "true", "yes"}
+)
+MAX_HOSTED_ROWS = int(os.environ.get("MAX_TRAINING_ROWS", "15000"))
+MAX_HOSTED_CV = int(os.environ.get("MAX_CV_FOLDS", "3"))
 
 ROUTES: list[dict[str, str]] = [
     {
@@ -536,16 +550,32 @@ def _normalize_transactions_df(transactions: pd.DataFrame) -> pd.DataFrame:
     """Ensure Product_List contains parsed lists (never stringified literals) and valid dates."""
     if transactions.empty:
         return transactions
+
+    needs_list_parse = False
+    if "Product_List" in transactions.columns:
+        non_null = transactions["Product_List"].dropna()
+        sample_val = non_null.iloc[0] if not non_null.empty else None
+        needs_list_parse = isinstance(sample_val, str) or pd.api.types.is_string_dtype(transactions["Product_List"])
+
+    needs_dt_parse = (
+        "Timestamp" in transactions.columns
+        and not pd.api.types.is_datetime64_any_dtype(transactions["Timestamp"])
+    )
+
+    if not needs_list_parse and not needs_dt_parse:
+        return transactions
+
     df = transactions.copy()
-    if "Product_List" in df.columns:
-        sample_val = df["Product_List"].dropna().iloc[0] if not df["Product_List"].dropna().empty else None
-        if isinstance(sample_val, str) or pd.api.types.is_string_dtype(df["Product_List"]):
-            df["Product_List"] = pd.Series(
-                [parse_products(v) if isinstance(v, str) else (v if isinstance(v, list) else []) for v in df["Product_List"]],
-                index=df.index,
-                dtype=object,
-            )
-    if "Timestamp" in df.columns and not pd.api.types.is_datetime64_any_dtype(df["Timestamp"]):
+    if needs_list_parse:
+        df["Product_List"] = pd.Series(
+            [
+                parse_products(v) if isinstance(v, str) else (v if isinstance(v, list) else [])
+                for v in df["Product_List"]
+            ],
+            index=df.index,
+            dtype=object,
+        )
+    if needs_dt_parse:
         df["Timestamp"] = pd.to_datetime(df["Timestamp"], errors="coerce")
     return df
 
@@ -560,10 +590,33 @@ def get_cached_artifact(model_file: str, modified_time: float) -> dict[str, Any]
 
 
 def get_active_artifact() -> tuple[dict[str, Any], float]:
-    """Load the active model artifact or stop cleanly with user guidance."""
+    """Load session or disk model artifact, auto-bootstrapping from sample data if missing."""
+    if "session_artifact" in st.session_state:
+        return (
+            st.session_state["session_artifact"],
+            float(st.session_state.get("session_artifact_mtime", 0.0)),
+        )
+
     if not MODEL_FILE.exists():
-        st.warning("No pre-trained model artifact found. Use **Train / Update Model** in the sidebar to initialize.")
-        st.stop()
+        if SAMPLE_DATASET.exists():
+            try:
+                with st.spinner("Initializing starter model from bundled sample dataset..."):
+                    train_and_save(
+                        SAMPLE_DATASET,
+                        MODEL_FILE,
+                        horizon_days=365,
+                        model_name="xgboost",
+                        cv_folds=0,
+                        compute_shap=True,
+                    )
+                gc.collect()
+            except Exception as error:
+                st.error(f"Auto-initialization failed: {error}")
+                st.stop()
+        else:
+            st.warning("No pre-trained model artifact found. Use **Train / Update Model** in the sidebar to initialize.")
+            st.stop()
+
     mtime = MODEL_FILE.stat().st_mtime
     try:
         artifact = get_cached_artifact(str(MODEL_FILE), mtime)
@@ -573,14 +626,14 @@ def get_active_artifact() -> tuple[dict[str, Any], float]:
     return artifact, mtime
 
 
-@st.cache_data(show_spinner="Preparing executive dashboard metrics...")
+@st.cache_data(max_entries=2, show_spinner="Preparing executive dashboard metrics...")
 def get_cached_dashboard_data(_transactions: pd.DataFrame, cache_key: tuple[float, int]) -> dict[str, pd.DataFrame]:
     """Compute and cache aggregate tables for the Executive Dashboard."""
     _ = cache_key
     return dashboard_data(_transactions)
 
 
-@st.cache_data(show_spinner="Indexing customer directory...")
+@st.cache_data(max_entries=2, show_spinner="Indexing customer directory...")
 def get_customer_directory(_transactions: pd.DataFrame, cache_key: tuple[float, int]) -> tuple[list[str], str | None]:
     """Return sorted unique customers and the top historical spender."""
     _ = cache_key
@@ -591,7 +644,7 @@ def get_customer_directory(_transactions: pd.DataFrame, cache_key: tuple[float, 
     return all_customers, top_spender
 
 
-@st.cache_data(show_spinner="Building recommendation co-occurrence index...")
+@st.cache_data(max_entries=2, show_spinner="Building recommendation co-occurrence index...")
 def build_recommender_index(_transactions: pd.DataFrame, cache_key: tuple[float, int]) -> dict[str, Any]:
     """Precompute popularity, context, and basket co-occurrence once per artifact load."""
     _ = cache_key
@@ -668,7 +721,7 @@ def fast_top_recommendation(
     return best_product
 
 
-@st.cache_data(show_spinner="Scoring customer cohort...")
+@st.cache_data(max_entries=2, show_spinner="Scoring customer cohort...")
 def compute_batch_cohort(
     _artifact: dict[str, Any],
     batch_size: int,
@@ -748,7 +801,7 @@ def compute_batch_cohort(
     return pd.DataFrame(output_rows)
 
 
-@st.cache_data(show_spinner="Mining FP-Growth association rules...")
+@st.cache_data(max_entries=2, show_spinner="Mining FP-Growth association rules...")
 def get_cached_market_basket_rules(
     _transactions: pd.DataFrame,
     min_support: float,
@@ -766,7 +819,7 @@ def get_cached_market_basket_rules(
     )
 
 
-@st.cache_data(ttl=15, show_spinner="Loading MLflow experiment history...")
+@st.cache_data(ttl=15, max_entries=2, show_spinner="Loading MLflow experiment history...")
 def get_cached_mlflow_runs() -> pd.DataFrame:
     """Retrieve historical MLflow runs with short TTL caching."""
     return get_experiment_runs()
@@ -837,11 +890,25 @@ def render_404_page(invalid_route: str) -> None:
 # ============================================================================
 # SHARED CHROME: SIDEBAR & HERO BANNER
 # ============================================================================
+def _count_csv_rows(source: Path | BytesIO) -> int:
+    """Count approximate data rows in a CSV source without loading into pandas."""
+    if isinstance(source, BytesIO):
+        raw_bytes = source.getvalue()
+        return max(0, raw_bytes.count(b"\n") - 1)
+    with open(source, "rb") as fh:
+        return max(0, sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(65536), b"")) - 1)
+
+
 def render_sidebar() -> None:
     """Render model configuration and retraining controls in the sidebar."""
     with st.sidebar:
         st.subheader("Model Configuration")
-        st.caption("Algorithm, forward prediction horizon, and dataset settings.")
+        if IS_HOSTED_ENV:
+            st.caption(
+                f"Cloud mode: training runs on up to {MAX_HOSTED_ROWS:,} rows and is stored per session."
+            )
+        else:
+            st.caption("Algorithm, forward prediction horizon, and dataset settings.")
 
         model_choice = st.selectbox(
             "Classifier",
@@ -860,21 +927,23 @@ def render_sidebar() -> None:
             help="Window to check whether a customer makes a repeat purchase.",
         )
 
+        max_cv = MAX_HOSTED_CV if IS_HOSTED_ENV else 10
         cv_folds = st.slider(
             "Cross-Validation Folds",
             min_value=0,
-            max_value=10,
+            max_value=max_cv,
             value=0,
             step=1,
-            help="Set to 0 to skip CV. 5 is recommended for rigorous evaluation.",
+            help="Set to 0 to skip CV. Lower folds train faster on constrained resources.",
         )
 
+        default_sample = 1.0 if not RAW_DATASET.exists() else 0.1
         sample_rate = st.select_slider(
             "Training Data Sampling",
             options=[0.05, 0.1, 0.25, 0.5, 1.0],
-            value=0.1,
+            value=default_sample,
             format_func=lambda x: f"{int(x * 100)}% ({'Fast' if x <= 0.1 else 'Standard'})",
-            help="Subsample fraction for fast iteration.",
+            help="Subsample fraction for fast iteration or full small-dataset training.",
         )
 
         upload = st.file_uploader(
@@ -884,6 +953,16 @@ def render_sidebar() -> None:
         )
 
         train_clicked = st.button("Train / Update Model", type="primary", use_container_width=True)
+
+        if "session_artifact" in st.session_state and st.button(
+            "Reset to Default Model", use_container_width=True
+        ):
+            st.session_state.pop("session_artifact", None)
+            st.session_state.pop("session_artifact_mtime", None)
+            st.session_state.pop("customer_select_box", None)
+            st.cache_data.clear()
+            gc.collect()
+            st.rerun()
 
         if train_clicked:
             if upload is None and not DEFAULT_DATASET.exists():
@@ -895,23 +974,56 @@ def render_sidebar() -> None:
                 return
 
             source: Path | BytesIO = BytesIO(upload.getvalue()) if upload is not None else DEFAULT_DATASET
-            try:
-                with st.spinner(
-                    f"Training {MODEL_DISPLAY_NAMES.get(model_choice, model_choice)} "
-                    f"({int(sample_rate * 100)}% sample)..."
-                ):
-                    train_and_save(
-                        source,
-                        MODEL_FILE,
-                        int(horizon),
-                        model_name=model_choice,
-                        cv_folds=int(cv_folds),
-                        sample_frac=float(sample_rate) if sample_rate < 1.0 else None,
-                        compute_shap=True,
+            effective_sample = float(sample_rate) if sample_rate < 1.0 else None
+
+            if IS_HOSTED_ENV:
+                total_rows = _count_csv_rows(source)
+                projected_rows = int(total_rows * (effective_sample or 1.0))
+                if projected_rows > MAX_HOSTED_ROWS and total_rows > 0:
+                    effective_sample = max(0.01, MAX_HOSTED_ROWS / total_rows)
+                    st.info(
+                        f"Free-tier memory guard: sampling ~{MAX_HOSTED_ROWS:,} of {total_rows:,} rows."
                     )
-                get_cached_artifact.clear()
+
+            try:
+                pct_label = int((effective_sample or 1.0) * 100)
+                with st.spinner(
+                    f"Training {MODEL_DISPLAY_NAMES.get(model_choice, model_choice)} ({pct_label}% sample)..."
+                ):
+                    if IS_HOSTED_ENV:
+                        if "session_tmp_dir" not in st.session_state:
+                            st.session_state["session_tmp_dir"] = tempfile.mkdtemp(prefix="cip_session_")
+                        session_model_path = Path(st.session_state["session_tmp_dir"]) / "session_model.joblib"
+                        trained_artifact = train_and_save(
+                            source,
+                            session_model_path,
+                            int(horizon),
+                            model_name=model_choice,
+                            cv_folds=int(cv_folds),
+                            sample_frac=effective_sample,
+                            compute_shap=True,
+                        )
+                        if "transactions" in trained_artifact:
+                            trained_artifact["transactions"] = _normalize_transactions_df(
+                                trained_artifact["transactions"]
+                            )
+                        st.session_state["session_artifact"] = trained_artifact
+                        st.session_state["session_artifact_mtime"] = time.time()
+                    else:
+                        train_and_save(
+                            source,
+                            MODEL_FILE,
+                            int(horizon),
+                            model_name=model_choice,
+                            cv_folds=int(cv_folds),
+                            sample_frac=effective_sample,
+                            compute_shap=True,
+                        )
+                        get_cached_artifact.clear()
+
                 st.cache_data.clear()
                 st.session_state.pop("customer_select_box", None)
+                gc.collect()
                 st.success("Model updated successfully.")
                 st.rerun()
             except (DataQualityError, ValueError, OSError) as error:
@@ -1032,7 +1144,7 @@ def page_dashboard() -> None:
             apply_clean_chart_layout(fig_city, x_prefix="$", show_legend=False)
             st.plotly_chart(fig_city, use_container_width=True)
 
-    row2_left, row2_right = st.columns([1.2, 1.0])
+    row2_left, row2_right = st.columns([1.15, 1.0])
     with row2_left:
         top_prod_df = dash_data["products"].sort_values("Times purchased", ascending=True).tail(10)
         if top_prod_df.empty:
@@ -1048,6 +1160,7 @@ def page_dashboard() -> None:
                 color_continuous_scale=["#38bdf8", "#6366f1", "#4338ca"],
             )
             apply_clean_chart_layout(fig_prod, show_legend=False)
+            fig_prod.update_layout(height=420)
             st.plotly_chart(fig_prod, use_container_width=True)
 
     with row2_right:
@@ -1062,7 +1175,23 @@ def page_dashboard() -> None:
                 title="Payment Method Breakdown",
                 color_discrete_sequence=px.colors.qualitative.Safe,
             )
+            fig_pm.update_traces(
+                textposition="inside",
+                textinfo="percent",
+                domain={"x": [0.06, 0.94], "y": [0.12, 0.96]},
+            )
             apply_clean_chart_layout(fig_pm, show_legend=True)
+            fig_pm.update_layout(
+                height=420,
+                margin={"l": 16, "r": 16, "t": 52, "b": 68},
+                legend={
+                    "orientation": "h",
+                    "yanchor": "top",
+                    "y": -0.06,
+                    "xanchor": "center",
+                    "x": 0.5,
+                },
+            )
             st.plotly_chart(fig_pm, use_container_width=True)
         else:
             st.info("Payment method column not present in this dataset.")
@@ -1797,7 +1926,7 @@ def page_data_quality() -> None:
                     <div><b>Cache Status:</b> {'Active' if cache_exists else 'Not Cached'}</div>
                     <div><b>Cached Artifact:</b> {cache_label}</div>
                     <div><b>Parquet Footprint:</b> {cache_size_mb:.1f} MB</div>
-                    <div><b>Raw CSV Source:</b> {raw_csv_text}</div>
+                    <div><b>Source CSV File:</b> {raw_csv_text}</div>
                 </div>
             </div>
             """,

@@ -25,6 +25,7 @@ from src.utils.config import (
     RANDOM_FOREST_PARAMS,
     RANDOM_STATE,
     XGBOOST_PARAMS,
+    get_n_jobs,
 )
 
 
@@ -66,7 +67,7 @@ def _build_classifier(model_name: str) -> Any:
             min_samples_leaf=params.get("min_samples_leaf", 5),
             class_weight=params.get("class_weight", "balanced"),
             random_state=RANDOM_STATE,
-            n_jobs=-1,
+            n_jobs=get_n_jobs(),
         )
 
     if model_name == "xgboost":
@@ -82,7 +83,7 @@ def _build_classifier(model_name: str) -> Any:
             eval_metric=params.get("eval_metric", "logloss"),
             verbosity=params.get("verbosity", 0),
             random_state=RANDOM_STATE,
-            n_jobs=-1,
+            n_jobs=get_n_jobs(),
         )
 
     if model_name == "lightgbm":
@@ -99,7 +100,7 @@ def _build_classifier(model_name: str) -> Any:
             is_unbalance=params.get("is_unbalance", True),
             verbose=params.get("verbose", -1),
             random_state=RANDOM_STATE,
-            n_jobs=-1,
+            n_jobs=get_n_jobs(),
         )
 
     raise ValueError(

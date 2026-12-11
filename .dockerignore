@@ -14,21 +14,30 @@ build/
 dist/
 *.egg-info/
 
-# Large local datasets (mount via volume instead)
+# Large local datasets (starter sample under data/sample/ is included)
 data/raw/*.csv
 data/processed/*.parquet
 
-# Model artifacts & experiment logs (mount via volume)
+# Model artifacts & experiment logs (starter model is built during image build)
 models/*.joblib
 models/plots/*
 mlruns/
 mlflow.db
 
-# Notebook checkpoints
+# Notebook checkpoints & non-runtime repo files
 .ipynb_checkpoints/
+notebooks/
+tests/
+README.md
+PROJECT_REPORT.md
+run.ps1
+run_project.bat
+Makefile
+docker-compose.yml
 
-# Testing & coverage
+# Testing, lint & coverage
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 

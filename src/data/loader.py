@@ -151,7 +151,17 @@ def _clean_raw(raw: pd.DataFrame) -> pd.DataFrame:
 
     data["Transaction_ID"] = data["Transaction_ID"].astype("string").str.strip()
     data["Customer_Name"] = data["Customer_Name"].astype("string").str.strip()
-    data["Timestamp"] = pd.to_datetime(data["Date"], dayfirst=True, errors="coerce")
+    date_str = data["Date"].astype("string").str.strip()
+    iso_mask = date_str.str.match(r"^\d{4}[-/]", na=False)
+    if iso_mask.all():
+        data["Timestamp"] = pd.to_datetime(date_str, format="mixed", dayfirst=False, errors="coerce")
+    elif not iso_mask.any():
+        data["Timestamp"] = pd.to_datetime(date_str, format="mixed", dayfirst=True, errors="coerce")
+    else:
+        parsed = pd.Series(pd.NaT, index=data.index, dtype="datetime64[ns]")
+        parsed.loc[iso_mask] = pd.to_datetime(date_str.loc[iso_mask], format="mixed", dayfirst=False, errors="coerce")
+        parsed.loc[~iso_mask] = pd.to_datetime(date_str.loc[~iso_mask], format="mixed", dayfirst=True, errors="coerce")
+        data["Timestamp"] = parsed
 
     # Filter out rows with invalid critical identifiers
     valid_rows = (

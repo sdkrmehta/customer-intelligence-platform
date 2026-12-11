@@ -4,3 +4,7 @@ showErrorDetails = false
 
 [browser]
 gatherUsageStats = false
+
+[server]
+headless = true
+maxUploadSize = 10

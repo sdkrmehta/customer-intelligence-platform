@@ -13,15 +13,20 @@ from typing import Any
 
 import pandas as pd
 
-# Allow file store as fallback if needed
-os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
+# Allow file store as fallback and silence verbose assistant hints
+os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
+os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+
+
+def _get_db_path() -> Path:
+    """Return local SQLite database path for MLflow tracking."""
+    return Path(__file__).resolve().parent.parent.parent / "mlflow.db"
 
 
 def get_tracking_uri() -> str:
     """Return local SQLite database URI for MLflow tracking."""
-    db_path = Path(__file__).resolve().parent.parent.parent / "mlflow.db"
     # Forward slashes for sqlite URI compatibility on Windows
-    return f"sqlite:///{db_path.as_posix()}"
+    return f"sqlite:///{_get_db_path().as_posix()}"
 
 
 def get_tracking_dir() -> Path:
@@ -51,8 +56,11 @@ def log_training_run(
     Returns
     -------
     str or None
-        MLflow run_id if successful, None if logging failed.
+        MLflow run_id if successful, None if logging failed or disabled.
     """
+    if os.environ.get("DISABLE_MLFLOW_LOG", "").lower() in {"1", "true", "yes"}:
+        return None
+
     try:
         import mlflow
 
@@ -127,6 +135,9 @@ def log_training_run(
 
 def get_experiment_runs(experiment_name: str = "retail-purchase-prediction") -> pd.DataFrame:
     """Retrieve historical logged runs from local MLflow for leaderboard analysis."""
+    if not _get_db_path().exists():
+        return pd.DataFrame()
+
     try:
         import mlflow
 

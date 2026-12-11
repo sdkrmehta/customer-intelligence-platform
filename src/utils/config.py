@@ -6,6 +6,7 @@ falling back to sensible defaults so the project works without the YAML file.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -162,3 +163,16 @@ REC_WEIGHT_ASSOCIATION: float = _weights.get("association", 1.8)
 _bands_cfg = _CFG.get("bands", {})
 BAND_HIGH_THRESHOLD: float = _bands_cfg.get("high_threshold", 0.60)
 BAND_MEDIUM_THRESHOLD: float = _bands_cfg.get("medium_threshold", 0.30)
+
+
+def get_n_jobs() -> int:
+    """Return worker thread count for ML estimators, bounded on hosted free-tier containers."""
+    env_override = os.environ.get("ML_N_JOBS")
+    if env_override is not None:
+        try:
+            return int(env_override)
+        except ValueError:
+            pass
+    if os.environ.get("RENDER") or os.environ.get("CLOUD_FREE_TIER"):
+        return 1
+    return -1
